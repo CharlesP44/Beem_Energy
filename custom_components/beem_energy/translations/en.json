@@ -1,4 +1,66 @@
 {
+  "config": {
+    "step": {
+      "user": {
+        "title": "Set up Beem Energy",
+        "description": "Sign in to your Beem Energy account.",
+        "data": {
+          "email": "Email",
+          "password": "Password"
+        }
+      },
+      "reauth_confirm": {
+        "title": "Sign in to Beem Energy again",
+        "description": "Beem rejected the credentials of {email}. Enter the account's current password.",
+        "data": {
+          "password": "Password"
+        }
+      },
+      "reconfigure": {
+        "title": "Update Beem credentials",
+        "description": "Enter the email and password of the same Beem account.",
+        "data": {
+          "email": "Email",
+          "password": "Password"
+        }
+      }
+    },
+    "error": {
+      "invalid_auth": "Invalid credentials",
+      "cannot_connect": "Unable to connect to the Beem servers",
+      "rate_limited": "Too many sign-in attempts (HTTP 429). Try again in about twenty minutes.",
+      "no_devices_found": "No Beem device found on this account.",
+      "unknown": "Unexpected error"
+    },
+    "abort": {
+      "already_configured": "This account is already configured",
+      "reauth_successful": "Signed in again successfully",
+      "reconfigure_successful": "Credentials updated",
+      "wrong_account": "These credentials belong to a different Beem account than the configured one."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Beem Energy options",
+        "data": {
+          "freshness_window": "MQTT freshness window (seconds)",
+          "rest_poll_interval": "REST refresh interval (seconds)",
+          "enable_backend_keepalive": "Keep live data streams open",
+          "backend_keepalive_interval": "Keep-alive interval (seconds)",
+          "include_beemboxes_in_balance": "Include BeemOn (Plug & Play) in the home balance",
+          "extra_production_sensors": "External production sensors"
+        },
+        "data_description": {
+          "freshness_window": "After this delay without an MQTT message, sensors fall back to REST data, then become unavailable.",
+          "rest_poll_interval": "How often the Beem API is polled. Too low a value risks HTTP 429 blocks.",
+          "enable_backend_keepalive": "Regularly sends a keep-alive to Beem, like the app, to receive measurements over MQTT.",
+          "include_beemboxes_in_balance": "Adds the production of the account's BeemOn to home consumption and self-consumption.",
+          "extra_production_sensors": "Power sensors (W or kW) of panels from another brand, connected on the home side. Counted for the first battery."
+        }
+      }
+    }
+  },
   "entity": {
     "select": {
       "battery_mode": {
@@ -34,6 +96,284 @@
       },
       "max_soc": {
         "name": "Charge Limit"
+      }
+    },
+    "sensor": {
+      "battery_power": {
+        "name": "Battery power"
+      },
+      "meter_power": {
+        "name": "Grid power"
+      },
+      "solar_power": {
+        "name": "Solar power"
+      },
+      "inverter_power": {
+        "name": "Inverter power"
+      },
+      "soc": {
+        "name": "State of charge"
+      },
+      "working_mode_label": {
+        "name": "Working mode"
+      },
+      "number_of_cycles": {
+        "name": "Cycles"
+      },
+      "number_of_modules": {
+        "name": "Modules"
+      },
+      "global_soh": {
+        "name": "State of health"
+      },
+      "capacity_in_kwh": {
+        "name": "Capacity"
+      },
+      "max_power": {
+        "name": "Maximum power"
+      },
+      "is_battery_working_mode_ok": {
+        "name": "Working mode OK"
+      },
+      "last_known_measure_date": {
+        "name": "Last measure"
+      },
+      "is_battery_in_backup_mode": {
+        "name": "Backup mode"
+      },
+      "mppt1_power": {
+        "name": "MPPT 1 power"
+      },
+      "mppt2_power": {
+        "name": "MPPT 2 power"
+      },
+      "mppt3_power": {
+        "name": "MPPT 3 power"
+      },
+      "battery_power_charging": {
+        "name": "Charging power"
+      },
+      "battery_power_discharging": {
+        "name": "Discharging power"
+      },
+      "solar_power_production": {
+        "name": "Solar production"
+      },
+      "meter_power_consumption": {
+        "name": "Grid consumption"
+      },
+      "meter_power_injection": {
+        "name": "Grid injection"
+      },
+      "battery_power_charging_kwh": {
+        "name": "Energy charged"
+      },
+      "battery_power_discharging_kwh": {
+        "name": "Energy discharged"
+      },
+      "solar_power_production_kwh": {
+        "name": "Solar energy produced"
+      },
+      "meter_power_consumption_kwh": {
+        "name": "Energy from grid"
+      },
+      "meter_power_injection_kwh": {
+        "name": "Energy to grid"
+      },
+      "solar_autoconsumption_kwh": {
+        "name": "Self-consumed solar energy"
+      },
+      "home_total_consumption_kwh": {
+        "name": "Home energy consumption"
+      },
+      "autoconsumption": {
+        "name": "Solar self-consumption"
+      },
+      "total_consumption": {
+        "name": "Home consumption"
+      },
+      "mqtt_last_update": {
+        "name": "Last MQTT update"
+      },
+      "charge_from_grid_schedule": {
+        "name": "Grid charging schedule"
+      },
+      "prevent_discharge_schedule": {
+        "name": "Discharge blocking schedule"
+      },
+      "firmware": {
+        "name": "Firmware"
+      },
+      "firmware_data_logger": {
+        "name": "Firmware data-logger"
+      },
+      "firmware_monitor": {
+        "name": "Firmware monitor"
+      },
+      "firmware_dc_ac": {
+        "name": "Firmware DC-AC"
+      },
+      "firmware_dc_dc": {
+        "name": "Firmware DC-DC"
+      },
+      "firmware_bms": {
+        "name": "Firmware BMS"
+      },
+      "mqtt_debug": {
+        "name": "MQTT debug"
+      },
+      "mppt_id": {
+        "name": "MPPT ID"
+      },
+      "orientation": {
+        "name": "Orientation"
+      },
+      "tilt": {
+        "name": "Tilt"
+      },
+      "peak_power": {
+        "name": "Peak power"
+      },
+      "solar_panels_in_parallel": {
+        "name": "Panels in parallel"
+      },
+      "solar_panels_in_series": {
+        "name": "Panels in series"
+      },
+      "beembox_power": {
+        "name": "Power"
+      },
+      "beembox_today": {
+        "name": "Production today"
+      },
+      "beembox_month": {
+        "name": "Production this month"
+      },
+      "beembox_wifi": {
+        "name": "Wi-Fi signal"
+      },
+      "beembox_last_production": {
+        "name": "Last production"
+      },
+      "es_power": {
+        "name": "Channel {channel} power"
+      },
+      "es_apparent_power": {
+        "name": "Channel {channel} apparent power"
+      },
+      "es_voltage": {
+        "name": "Channel {channel} voltage"
+      },
+      "es_current": {
+        "name": "Channel {channel} current"
+      },
+      "es_freq": {
+        "name": "Channel {channel} frequency"
+      },
+      "es_pf": {
+        "name": "Channel {channel} power factor"
+      },
+      "es_energy_active_total": {
+        "name": "Channel {channel} energy consumed"
+      },
+      "es_energy_active_returned_total": {
+        "name": "Channel {channel} energy returned"
+      }
+    }
+  },
+  "services": {
+    "export_to_csv": {
+      "name": "Export data to CSV (standard)",
+      "description": "Exports a range of historical data to raw CSV files.",
+      "fields": {
+        "device": {
+          "name": "Beem device",
+          "description": "Select the Beem Energy device."
+        },
+        "start_date": {
+          "name": "Start date",
+          "description": "The first day to include in the export."
+        },
+        "end_date": {
+          "name": "End date",
+          "description": "The last day to include in the export."
+        }
+      }
+    },
+    "export_for_import": {
+      "name": "Export for import (generic)",
+      "description": "Exports data as a cumulative CSV with a generic statistic ID (beem_energy:...). Useful for external tools.",
+      "fields": {
+        "device": {
+          "name": "Beem device",
+          "description": "Select the Beem Energy device."
+        },
+        "start_date": {
+          "name": "Start date",
+          "description": "The first day to include in the export."
+        },
+        "end_date": {
+          "name": "End date",
+          "description": "The last day to include in the export."
+        }
+      }
+    },
+    "export_for_ha_import": {
+      "name": "Export for HA re-import (advanced)",
+      "description": "Exports data using the IDs of the existing sensors. WARNING: for advanced users who want to fill in the history of specific sensors.",
+      "fields": {
+        "device": {
+          "name": "Beem device",
+          "description": "Select the Beem Energy device."
+        },
+        "start_date": {
+          "name": "Start date",
+          "description": "The first day to include in the export."
+        },
+        "end_date": {
+          "name": "End date",
+          "description": "The last day to include in the export."
+        }
+      }
+    },
+    "import_statistic": {
+      "name": "Import statistics from a file",
+      "description": "Imports statistics from a CSV file located in the /config folder.",
+      "fields": {
+        "filename": {
+          "name": "File name",
+          "description": "Path of a .csv file relative to the /config folder (e.g. 'beem_exports/my_import.csv'). Paths that leave /config are rejected. Administrators only."
+        }
+      }
+    },
+    "import_ha_statistics_files": {
+      "name": "Import all HA history files",
+      "description": "Finds and imports all CSV files generated by the 'export_for_ha_import' service in /config/beem_exports (and the former /config/www/beem_exports folder)."
+    },
+    "set_schedule": {
+      "name": "Set a battery schedule",
+      "description": "Replaces a battery's time slots for charging from the grid or preventing discharge. Other settings are unchanged. Slots must not overlap each other or those of the other schedule. The matching switch turns the schedule on or off.",
+      "fields": {
+        "device": {
+          "name": "Battery",
+          "description": "The Beem battery."
+        },
+        "type": {
+          "name": "Schedule",
+          "description": "charge_from_grid: allow charging from the grid. prevent_discharge: block discharging."
+        },
+        "periods": {
+          "name": "Slots",
+          "description": "List of slots with start and stop in HH:MM format (see the example). stop 00:00 = midnight; a slot may cross midnight (22:00 to 02:00). An empty list removes all slots of this schedule."
+        }
+      }
+    }
+  },
+  "selector": {
+    "schedule_type": {
+      "options": {
+        "charge_from_grid": "Charge from the grid",
+        "prevent_discharge": "Prevent discharge"
       }
     }
   }

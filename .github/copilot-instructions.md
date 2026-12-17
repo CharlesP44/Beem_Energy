@@ -1,19 +1,24 @@
 # Instructions pour GitHub Copilot
 
 ## Contexte du projet
-Ce dépôt contient une intégration Home Assistant pour l'écosystème Beem Energy, permettant de surveiller la production solaire, l'état de la batterie et la consommation en temps réel.
+Intégration Home Assistant non officielle pour Beem Energy (batteries, BeemBox, EnergySwitch). L'API et le MQTT Beem sont entièrement gérés par la bibliothèque PyPI `beem-energy` (pybeem) : l'intégration ne fait aucun appel HTTP ni MQTT direct.
 
-## Installation
-L'intégration peut être installée via HACS ou manuellement en copiant le dossier `beem_integration` dans `custom_components/`.
+## Structure
+- `custom_components/beem_energy/` : l'intégration.
+  - `__init__.py` : setup de l'entrée, `entry.runtime_data` (`BeemRuntimeData`, défini dans `coordinator.py`).
+  - `coordinator.py` : `BeemCoordinator`, polling REST via `BeemClient.get_snapshot`.
+  - `mqtt_listener.py` : session MQTT, buffers par appareil, fraîcheur et keep-alive.
+  - `buffers.py`, `entity.py` : buffers MQTT, vue REST, bases d'entités.
+  - `sensor.py` (batteries), `sensor_energyswitch.py`, `sensor_equipment.py` (panneaux, BeemBox), `select.py`, `switch.py`, `number.py`.
+  - `services/` : export et import CSV.
+- `tests/` : tests avec `pytest-homeassistant-custom-component`, `BeemClient` simulé dans `conftest.py`.
+
+## Conventions
+- Python 3.13 minimum (Home Assistant 2025.11, clé `homeassistant` de `hacs.json`).
+- Ruff : `ruff check .` et `ruff format .` (configuration dans `pyproject.toml`).
+- Commentaires, docstrings et messages de log en français.
+- Noms d'entités par `_attr_translation_key` et `translations/*.json` (garder `strings.json` aligné sur `en.json`).
+- Ne jamais changer un `unique_id` existant. Les `entity_id` historiques sont conservés avec `legacy_entity_id` (`entity.py`).
 
 ## Tests
-Utilisez `pytest` pour les tests. Les dépendances de test sont spécifiées dans `requirements_test.txt`.
-
-## Conventions de code
-Le code est écrit en Python 3.8+, avec des docstrings conformes au style Google Python.
-
-## Structure des fichiers
-Le code source se trouve dans `custom_components/beem_energy/`, les tests dans le dossier `tests/`.
-
-## Instructions pour Copilot
-Lorsque vous générez du code pour cette intégration, assurez-vous de respecter les conventions de codage Python et d'utiliser les bibliothèques appropriées.
+`pip install -r requirements_test.txt` puis `pytest`. Pour la version minimale : `pip install -r tests/requirements_min.txt`.
