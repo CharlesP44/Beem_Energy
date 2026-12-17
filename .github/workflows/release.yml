@@ -1,32 +1,48 @@
-name: Release asset
+name: Release
 
-# Joint beem_energy.zip à chaque release publiée. HACS installe ce zip
-# (hacs.json : zip_release + filename) et affiche son compteur de
-# téléchargements GitHub.
+# Publie une release avec beem_energy.zip, que HACS installe (hacs.json :
+# zip_release + filename) et dont il affiche le compteur de téléchargements.
+#
+# Les releases du dépôt sont immuables : une fois publiée, une release
+# n'accepte plus de fichier joint. Ce workflow crée donc la release en
+# brouillon, y joint le zip, puis la publie.
+#
+# Lancement : Actions > Release > Run workflow, avec la version de
+# manifest.json (ex. 2026.12.17b2 ou 2026.12.17). Une version avec a, b ou rc
+# est publiée en pré-release. Les notes sont la section de CHANGELOG.md
+# de la version (sans son suffixe de pré-release).
 
 on:
-  release:
-    types: [published]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version de manifest.json (sans le v), ex. 2026.12.17b2"
+        required: true
+        type: string
 
 permissions:
   contents: write
 
 jobs:
-  zip:
-    name: Build and upload beem_energy.zip
+  release:
+    name: Build zip and publish the release
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Check manifest version matches the release tag
+      - name: Check the version
         env:
-          TAG: ${{ github.event.release.tag_name }}
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
         run: |
           manifest_version=$(jq -r .version custom_components/beem_energy/manifest.json)
-          tag_version="${TAG#v}"
-          if [ "$manifest_version" != "$tag_version" ]; then
-            echo "::error::manifest.json version ($manifest_version) != release tag ($TAG)"
+          if [ "$manifest_version" != "$VERSION" ]; then
+            echo "::error::manifest.json version ($manifest_version) != $VERSION"
+            exit 1
+          fi
+          if gh release view "v$VERSION" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::error::La release v$VERSION existe déjà"
             exit 1
           fi
 
@@ -38,8 +54,41 @@ jobs:
           zip -r "$GITHUB_WORKSPACE/beem_energy.zip" . -x '*__pycache__*' '*.pyc'
           unzip -l "$GITHUB_WORKSPACE/beem_energy.zip"
 
-      - name: Upload zip to the release
+      - name: Release notes from CHANGELOG.md
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          base="${VERSION%%[ab]*}"
+          base="${base%%rc*}"
+          awk -v h="## $base" '
+            $0 == h { on = 1; next }
+            on && /^## / { exit }
+            on { print }
+          ' CHANGELOG.md > section.md
+          if [ ! -s section.md ]; then
+            echo "::error::Section « ## $base » absente de CHANGELOG.md"
+            exit 1
+          fi
+          if [ "$base" != "$VERSION" ]; then
+            {
+              echo "**Pré-release de test.** Pour la voir dans la Marketplace, activez l'affichage des versions bêta sur la fiche de l'intégration. Faites une sauvegarde de Home Assistant avant la mise à jour."
+              echo
+            } > notes.md
+            echo "PRERELEASE=--prerelease" >> "$GITHUB_ENV"
+          fi
+          cat section.md >> notes.md
+          cat notes.md
+
+      - name: Create the draft, attach the zip, publish
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.event.release.tag_name }}
-        run: gh release upload "$TAG" beem_energy.zip --clobber --repo "$GITHUB_REPOSITORY"
+          TAG: v${{ inputs.version }}
+        run: |
+          gh release create "$TAG" beem_energy.zip \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "$TAG" \
+            --notes-file notes.md \
+            --draft $PRERELEASE
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name'

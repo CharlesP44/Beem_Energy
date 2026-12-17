@@ -17,7 +17,7 @@ Première version issue de l'audit de décembre 2026, avec un code réécrit aut
 
 ### Publication
 
-- Chaque release GitHub contient `beem_energy.zip`, que HACS installe (`zip_release`). HACS affiche ainsi un nombre de téléchargements.
+- Chaque release GitHub contient `beem_energy.zip`, que la Marketplace installe (`zip_release`) et dont elle affiche le nombre de téléchargements. Les releases sont publiées par le workflow « Release » (lancement manuel), qui joint le zip avant la publication : une release publiée est immuable.
 
 ### Corrections importantes
 
