@@ -1,5 +1,5 @@
 # Tests sur la version minimale de Home Assistant (clé homeassistant de hacs.json).
-# Hors de la racine : Dependabot ne doit pas monter ces versions.
+# Exclu de Dependabot (exclude-paths dans .github/dependabot.yml).
 pytest-homeassistant-custom-component==0.13.294  # Home Assistant 2025.11.0
 pycares==4.11.0  # aiodns 3.5 (HA 2025.11) ne fonctionne pas avec pycares 5
 beem-energy==1.0.0
