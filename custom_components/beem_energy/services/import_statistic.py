@@ -11,6 +11,8 @@ from datetime import datetime
 import pandas as pd
 import voluptuous as vol
 from homeassistant.core import HomeAssistant, ServiceCall, valid_entity_id
+from homeassistant.exceptions import ServiceValidationError
+from homeassistant.helpers.service import async_register_admin_service
 from homeassistant.helpers import config_validation as cv
 from homeassistant.components.recorder.models import StatisticMeanType
 from homeassistant.components.recorder.statistics import (
@@ -21,6 +23,7 @@ from homeassistant.components.recorder.statistics import (
 )
 
 from ..const import DOMAIN
+from .export_csv import EXPORT_SUBDIR, LEGACY_EXPORT_SUBDIR
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -45,6 +48,31 @@ IMPORT_SCHEMA = vol.Schema(
 
 
 # --- Fonctions Helpers ---
+def resolve_import_path(config_dir: str, filename: str) -> Path:
+    """Chemin d'un fichier CSV à importer, confiné au dossier de configuration.
+
+    Refuse les chemins absolus, les « ../ » et les liens qui sortent de
+    /config, ainsi que tout fichier qui n'est pas un .csv (secrets.yaml,
+    .storage…).
+    """
+    root = Path(config_dir).resolve()
+    candidate = Path(filename or "")
+    if not filename or candidate.is_absolute():
+        raise ServiceValidationError(
+            f"Chemin refusé : '{filename}'. Indiquez un fichier .csv relatif au dossier /config."
+        )
+    path = (root / candidate).resolve()
+    if not path.is_relative_to(root) or path == root:
+        raise ServiceValidationError(
+            f"Chemin refusé : '{filename}' sort du dossier /config."
+        )
+    if path.suffix.lower() != ".csv":
+        raise ServiceValidationError(
+            f"Chemin refusé : '{filename}' n'est pas un fichier .csv."
+        )
+    return path
+
+
 def _handle_error(error_string: str):
     _LOGGER.warning(error_string)
 
@@ -221,7 +249,7 @@ async def _internal_import_file(hass: HomeAssistant, filename: str):
         if not filename:
             _handle_error("Filename cannot be empty.")
             return
-        file_path = f"{hass.config.config_dir}/{filename}"
+        file_path = str(resolve_import_path(hass.config.config_dir, filename))
         stats, unit_from_entity = await hass.async_add_executor_job(
             _prepare_data_to_import, file_path
         )
@@ -272,6 +300,8 @@ async def async_service_import_statistic(
 ):
     """Service to import statistics from a single file."""
     filename = service_call.data.get("filename")
+    # Valide le chemin avant toute lecture ou notification.
+    resolve_import_path(hass.config.config_dir, filename)
     await _internal_import_file(hass, filename)
 
 
@@ -279,13 +309,23 @@ async def async_import_ha_statistics_files(
     hass: HomeAssistant, service_call: ServiceCall
 ):
     _LOGGER.info("Mass import service for HA history files called.")
-    export_dir = Path(f"{hass.config.config_dir}/www/beem_exports")
-    if not export_dir.is_dir():
-        _LOGGER.warning("Export directory '/config/www/beem_exports' does not exist.")
-        return
-    files_to_import = list(export_dir.glob("*_import_ha_*.csv"))
+    # Dossier actuel, puis l'ancien emplacement sous www/ (exports antérieurs).
+    subdirs = (EXPORT_SUBDIR, LEGACY_EXPORT_SUBDIR)
+
+    def _find_files() -> list[str]:
+        found = []
+        for subdir in subdirs:
+            folder = Path(hass.config.path(subdir))
+            if folder.is_dir():
+                found.extend(
+                    f"{subdir}/{path.name}"
+                    for path in sorted(folder.glob("*_import_ha_*.csv"))
+                )
+        return found
+
+    files_to_import = await hass.async_add_executor_job(_find_files)
     if not files_to_import:
-        _LOGGER.info("No HA export files to import were found in %s.", export_dir)
+        _LOGGER.info("No HA export files to import were found in %s.", subdirs)
         await hass.services.async_call(
             "persistent_notification",
             "create",
@@ -297,8 +337,7 @@ async def async_import_ha_statistics_files(
     error_count = 0
     for file_path in files_to_import:
         try:
-            relative_path = f"www/beem_exports/{file_path.name}"
-            await _internal_import_file(hass, relative_path)
+            await _internal_import_file(hass, file_path)
             success_count += 1
         except Exception:
             error_count += 1
@@ -312,19 +351,20 @@ async def async_import_ha_statistics_files(
 
 
 def async_register_import_services(hass: HomeAssistant):
-    """Registers the import services."""
-    hass.services.async_register(
+    """Enregistre les services d'import, réservés aux administrateurs.
+
+    Ils lisent des fichiers de /config et réécrivent l'historique du recorder.
+    """
+    async_register_admin_service(
+        hass,
         DOMAIN,
         SERVICE_IMPORT_STATISTIC,
         partial(async_service_import_statistic, hass),
         schema=IMPORT_SCHEMA,
     )
-    hass.services.async_register(
-        DOMAIN, SERVICE_IMPORT_HA_FILES, partial(async_import_ha_statistics_files, hass)
+    async_register_admin_service(
+        hass,
+        DOMAIN,
+        SERVICE_IMPORT_HA_FILES,
+        partial(async_import_ha_statistics_files, hass),
     )
-
-
-def async_unload_import_services(hass: HomeAssistant):
-    """Removes the import services."""
-    hass.services.async_remove(DOMAIN, SERVICE_IMPORT_STATISTIC)
-    hass.services.async_remove(DOMAIN, SERVICE_IMPORT_HA_FILES)

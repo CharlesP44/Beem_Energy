@@ -1,4 +1,66 @@
 {
+  "config": {
+    "step": {
+      "user": {
+        "title": "Configura Beem Energy",
+        "description": "Collega il tuo account Beem Energy.",
+        "data": {
+          "email": "E-mail",
+          "password": "Password"
+        }
+      },
+      "reauth_confirm": {
+        "title": "Nuovo accesso a Beem Energy",
+        "description": "Beem ha rifiutato le credenziali di {email}. Inserisci la password attuale dell'account.",
+        "data": {
+          "password": "Password"
+        }
+      },
+      "reconfigure": {
+        "title": "Modifica le credenziali Beem",
+        "description": "Inserisci l'e-mail e la password dello stesso account Beem.",
+        "data": {
+          "email": "E-mail",
+          "password": "Password"
+        }
+      }
+    },
+    "error": {
+      "invalid_auth": "Credenziali non valide",
+      "cannot_connect": "Impossibile connettersi ai server Beem",
+      "rate_limited": "Troppi tentativi di accesso (HTTP 429). Riprova tra una ventina di minuti.",
+      "no_devices_found": "Nessun dispositivo Beem trovato su questo account.",
+      "unknown": "Errore imprevisto"
+    },
+    "abort": {
+      "already_configured": "Questo account è già configurato",
+      "reauth_successful": "Nuovo accesso riuscito",
+      "reconfigure_successful": "Credenziali aggiornate",
+      "wrong_account": "Queste credenziali appartengono a un account Beem diverso da quello configurato."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Opzioni Beem Energy",
+        "data": {
+          "freshness_window": "Finestra di validità MQTT (secondi)",
+          "rest_poll_interval": "Intervallo di aggiornamento REST (secondi)",
+          "enable_backend_keepalive": "Mantieni aperti i flussi in tempo reale",
+          "backend_keepalive_interval": "Intervallo dei keep-alive (secondi)",
+          "include_beemboxes_in_balance": "Includi i BeemOn (Plug & Play) nel bilancio della casa",
+          "extra_production_sensors": "Sensori di produzione esterni"
+        },
+        "data_description": {
+          "freshness_window": "Oltre questo intervallo senza messaggi MQTT, i sensori usano i dati REST, poi diventano non disponibili.",
+          "rest_poll_interval": "Frequenza di interrogazione dell'API Beem. Un valore troppo basso rischia blocchi HTTP 429.",
+          "enable_backend_keepalive": "Invia regolarmente un keep-alive a Beem, come l'app, per ricevere le misure via MQTT.",
+          "include_beemboxes_in_balance": "Aggiunge la produzione dei BeemOn dell'account al consumo e all'autoconsumo della casa.",
+          "extra_production_sensors": "Sensori di potenza (W o kW) di pannelli di un'altra marca, collegati lato casa. Contati per la prima batteria."
+        }
+      }
+    }
+  },
   "entity": {
     "select": {
       "battery_mode": {
@@ -34,6 +96,284 @@
       },
       "max_soc": {
         "name": "Limite di carica"
+      }
+    },
+    "sensor": {
+      "battery_power": {
+        "name": "Potenza batteria"
+      },
+      "meter_power": {
+        "name": "Potenza rete"
+      },
+      "solar_power": {
+        "name": "Potenza solare"
+      },
+      "inverter_power": {
+        "name": "Potenza inverter"
+      },
+      "soc": {
+        "name": "Stato di carica"
+      },
+      "working_mode_label": {
+        "name": "Modalità di funzionamento"
+      },
+      "number_of_cycles": {
+        "name": "Cicli"
+      },
+      "number_of_modules": {
+        "name": "Moduli"
+      },
+      "global_soh": {
+        "name": "Stato di salute"
+      },
+      "capacity_in_kwh": {
+        "name": "Capacità"
+      },
+      "max_power": {
+        "name": "Potenza massima"
+      },
+      "is_battery_working_mode_ok": {
+        "name": "Modalità di funzionamento OK"
+      },
+      "last_known_measure_date": {
+        "name": "Ultima misura"
+      },
+      "is_battery_in_backup_mode": {
+        "name": "Modalità backup"
+      },
+      "mppt1_power": {
+        "name": "Potenza MPPT 1"
+      },
+      "mppt2_power": {
+        "name": "Potenza MPPT 2"
+      },
+      "mppt3_power": {
+        "name": "Potenza MPPT 3"
+      },
+      "battery_power_charging": {
+        "name": "Potenza di carica"
+      },
+      "battery_power_discharging": {
+        "name": "Potenza di scarica"
+      },
+      "solar_power_production": {
+        "name": "Produzione solare"
+      },
+      "meter_power_consumption": {
+        "name": "Consumo dalla rete"
+      },
+      "meter_power_injection": {
+        "name": "Immissione in rete"
+      },
+      "battery_power_charging_kwh": {
+        "name": "Energia caricata"
+      },
+      "battery_power_discharging_kwh": {
+        "name": "Energia scaricata"
+      },
+      "solar_power_production_kwh": {
+        "name": "Energia solare prodotta"
+      },
+      "meter_power_consumption_kwh": {
+        "name": "Energia prelevata dalla rete"
+      },
+      "meter_power_injection_kwh": {
+        "name": "Energia immessa in rete"
+      },
+      "solar_autoconsumption_kwh": {
+        "name": "Energia solare autoconsumata"
+      },
+      "home_total_consumption_kwh": {
+        "name": "Consumo energetico della casa"
+      },
+      "autoconsumption": {
+        "name": "Autoconsumo solare"
+      },
+      "total_consumption": {
+        "name": "Consumo della casa"
+      },
+      "mqtt_last_update": {
+        "name": "Ultimo aggiornamento MQTT"
+      },
+      "charge_from_grid_schedule": {
+        "name": "Programma ricarica dalla rete"
+      },
+      "prevent_discharge_schedule": {
+        "name": "Programma blocco scarica"
+      },
+      "firmware": {
+        "name": "Firmware"
+      },
+      "firmware_data_logger": {
+        "name": "Firmware data-logger"
+      },
+      "firmware_monitor": {
+        "name": "Firmware monitor"
+      },
+      "firmware_dc_ac": {
+        "name": "Firmware DC-AC"
+      },
+      "firmware_dc_dc": {
+        "name": "Firmware DC-DC"
+      },
+      "firmware_bms": {
+        "name": "Firmware BMS"
+      },
+      "mqtt_debug": {
+        "name": "Debug MQTT"
+      },
+      "mppt_id": {
+        "name": "ID MPPT"
+      },
+      "orientation": {
+        "name": "Orientamento"
+      },
+      "tilt": {
+        "name": "Inclinazione"
+      },
+      "peak_power": {
+        "name": "Potenza di picco"
+      },
+      "solar_panels_in_parallel": {
+        "name": "Pannelli in parallelo"
+      },
+      "solar_panels_in_series": {
+        "name": "Pannelli in serie"
+      },
+      "beembox_power": {
+        "name": "Potenza"
+      },
+      "beembox_today": {
+        "name": "Produzione di oggi"
+      },
+      "beembox_month": {
+        "name": "Produzione del mese"
+      },
+      "beembox_wifi": {
+        "name": "Segnale Wi-Fi"
+      },
+      "beembox_last_production": {
+        "name": "Ultima produzione"
+      },
+      "es_power": {
+        "name": "Canale {channel} potenza"
+      },
+      "es_apparent_power": {
+        "name": "Canale {channel} potenza apparente"
+      },
+      "es_voltage": {
+        "name": "Canale {channel} tensione"
+      },
+      "es_current": {
+        "name": "Canale {channel} corrente"
+      },
+      "es_freq": {
+        "name": "Canale {channel} frequenza"
+      },
+      "es_pf": {
+        "name": "Canale {channel} fattore di potenza"
+      },
+      "es_energy_active_total": {
+        "name": "Canale {channel} energia consumata"
+      },
+      "es_energy_active_returned_total": {
+        "name": "Canale {channel} energia restituita"
+      }
+    }
+  },
+  "services": {
+    "export_to_csv": {
+      "name": "Esporta i dati in CSV (standard)",
+      "description": "Esporta un intervallo di dati storici in file CSV grezzi.",
+      "fields": {
+        "device": {
+          "name": "Dispositivo Beem",
+          "description": "Seleziona il dispositivo Beem Energy."
+        },
+        "start_date": {
+          "name": "Data di inizio",
+          "description": "Il primo giorno da includere nell'esportazione."
+        },
+        "end_date": {
+          "name": "Data di fine",
+          "description": "L'ultimo giorno da includere nell'esportazione."
+        }
+      }
+    },
+    "export_for_import": {
+      "name": "Esporta per importazione (generico)",
+      "description": "Esporta i dati in un CSV cumulativo con un ID statistico generico (beem_energy:...). Utile per strumenti esterni.",
+      "fields": {
+        "device": {
+          "name": "Dispositivo Beem",
+          "description": "Seleziona il dispositivo Beem Energy."
+        },
+        "start_date": {
+          "name": "Data di inizio",
+          "description": "Il primo giorno da includere nell'esportazione."
+        },
+        "end_date": {
+          "name": "Data di fine",
+          "description": "L'ultimo giorno da includere nell'esportazione."
+        }
+      }
+    },
+    "export_for_ha_import": {
+      "name": "Esporta per reimportazione in HA (avanzato)",
+      "description": "Esporta i dati usando gli ID dei sensori esistenti. ATTENZIONE: per utenti avanzati che vogliono completare lo storico di sensori specifici.",
+      "fields": {
+        "device": {
+          "name": "Dispositivo Beem",
+          "description": "Seleziona il dispositivo Beem Energy."
+        },
+        "start_date": {
+          "name": "Data di inizio",
+          "description": "Il primo giorno da includere nell'esportazione."
+        },
+        "end_date": {
+          "name": "Data di fine",
+          "description": "L'ultimo giorno da includere nell'esportazione."
+        }
+      }
+    },
+    "import_statistic": {
+      "name": "Importa statistiche da un file",
+      "description": "Importa statistiche da un file CSV nella cartella /config.",
+      "fields": {
+        "filename": {
+          "name": "Nome del file",
+          "description": "Percorso di un file .csv a partire dalla cartella /config (es. 'beem_exports/mio_import.csv'). I percorsi che escono da /config vengono rifiutati. Solo per amministratori."
+        }
+      }
+    },
+    "import_ha_statistics_files": {
+      "name": "Importa tutti i file di storico HA",
+      "description": "Cerca e importa tutti i file CSV generati dal servizio 'export_for_ha_import' presenti in /config/beem_exports (e nella vecchia cartella /config/www/beem_exports)."
+    },
+    "set_schedule": {
+      "name": "Imposta una programmazione della batteria",
+      "description": "Sostituisce le fasce orarie di carica dalla rete o di blocco della scarica di una batteria. Le altre impostazioni non cambiano. Le fasce non devono sovrapporsi tra loro né con quelle dell'altra programmazione. L'interruttore corrispondente attiva o disattiva la programmazione.",
+      "fields": {
+        "device": {
+          "name": "Batteria",
+          "description": "La batteria Beem interessata."
+        },
+        "type": {
+          "name": "Programmazione",
+          "description": "charge_from_grid: consenti la carica dalla rete. prevent_discharge: blocca la scarica."
+        },
+        "periods": {
+          "name": "Fasce",
+          "description": "Elenco di fasce con start e stop in formato HH:MM (vedi l'esempio). stop 00:00 = mezzanotte; una fascia può superare la mezzanotte (22:00 alle 02:00). Un elenco vuoto rimuove tutte le fasce di questa programmazione."
+        }
+      }
+    }
+  },
+  "selector": {
+    "schedule_type": {
+      "options": {
+        "charge_from_grid": "Carica dalla rete",
+        "prevent_discharge": "Blocco della scarica"
       }
     }
   }

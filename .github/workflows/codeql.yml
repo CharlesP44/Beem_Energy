@@ -8,12 +8,20 @@ on:
   schedule:
     - cron: '30 2 * * 1'  # Exécute une analyse complète tous les lundis à 2h30
 
+permissions:
+  contents: read
+
 jobs:
   analyze:
     name: CodeQL Analysis (Python)
+    # Le code scanning n'est pas disponible sur ce dépôt privé (il exige
+    # GitHub Code Security) : l'analyse ne tourne qu'une fois le dépôt public.
+    if: ${{ !github.event.repository.private }}
     runs-on: ubuntu-latest
 
     permissions:
+      # actions: read est requis par CodeQL sur un dépôt privé.
+      actions: read
       contents: read
       security-events: write
 
@@ -24,15 +32,15 @@ jobs:
 
     steps:
     - name: Checkout repository
-      uses: actions/checkout@v4
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
     # Initialise CodeQL
     - name: Initialize CodeQL
-      uses: github/codeql-action/init@v4
+      uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
       with:
         languages: ${{ matrix.language }}
         queries: +security-extended,security-and-quality
 
     # Pour Python, aucune étape de build n’est nécessaire
     - name: Perform CodeQL Analysis
-      uses: github/codeql-action/analyze@v4
+      uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7

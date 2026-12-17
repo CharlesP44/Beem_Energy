@@ -1,0 +1,45 @@
+name: Release asset
+
+# Joint beem_energy.zip à chaque release publiée. HACS installe ce zip
+# (hacs.json : zip_release + filename) et affiche son compteur de
+# téléchargements GitHub.
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: write
+
+jobs:
+  zip:
+    name: Build and upload beem_energy.zip
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Check manifest version matches the release tag
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          manifest_version=$(jq -r .version custom_components/beem_energy/manifest.json)
+          tag_version="${TAG#v}"
+          if [ "$manifest_version" != "$tag_version" ]; then
+            echo "::error::manifest.json version ($manifest_version) != release tag ($TAG)"
+            exit 1
+          fi
+
+      - name: Build zip
+        # HACS extrait le zip directement dans custom_components/beem_energy :
+        # les fichiers doivent être à la racine du zip.
+        run: |
+          cd custom_components/beem_energy
+          zip -r "$GITHUB_WORKSPACE/beem_energy.zip" . -x '*__pycache__*' '*.pyc'
+          unzip -l "$GITHUB_WORKSPACE/beem_energy.zip"
+
+      - name: Upload zip to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: gh release upload "$TAG" beem_energy.zip --clobber --repo "$GITHUB_REPOSITORY"

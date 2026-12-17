@@ -1,65 +1,73 @@
+# Copyright (c) 2025 CharlesP44
+# SPDX-License-Identifier: MIT
+"""Flux d'options de l'intégration Beem Energy."""
+
 from __future__ import annotations
+
 from typing import Any
+
 import voluptuous as vol
+from homeassistant.components.sensor import SensorDeviceClass
+from homeassistant.config_entries import ConfigFlowResult, OptionsFlow
+from homeassistant.const import Platform
+from homeassistant.helpers.selector import EntitySelector, EntitySelectorConfig
 
-from homeassistant import config_entries
+from .const import (
+    CONF_EXTRA_PRODUCTION,
+    CONF_FRESHNESS_WINDOW,
+    CONF_INCLUDE_BEEMBOXES,
+    CONF_KEEPALIVE_ENABLED,
+    CONF_KEEPALIVE_INTERVAL,
+    CONF_REST_POLL_INTERVAL,
+    DEFAULT_FRESHNESS_WINDOW,
+    DEFAULT_INCLUDE_BEEMBOXES,
+    DEFAULT_KEEPALIVE_ENABLED,
+    DEFAULT_KEEPALIVE_INTERVAL,
+    DEFAULT_REST_POLL_INTERVAL,
+    MAX_KEEPALIVE_INTERVAL,
+    MIN_KEEPALIVE_INTERVAL,
+)
 
-CONF_ENABLE_LIVE_MQTT = "enable_live_mqtt"
-CONF_BRAIN_SERIAL = "brain_serial"
-CONF_REST_POLL_INTERVAL = "rest_poll_interval"
+OPTIONS_SCHEMA = vol.Schema(
+    {
+        vol.Required(CONF_FRESHNESS_WINDOW, default=DEFAULT_FRESHNESS_WINDOW): vol.All(
+            vol.Coerce(int), vol.Range(min=10, max=3600)
+        ),
+        vol.Required(
+            CONF_REST_POLL_INTERVAL, default=DEFAULT_REST_POLL_INTERVAL
+        ): vol.All(vol.Coerce(int), vol.Range(min=30, max=3600)),
+        vol.Required(CONF_KEEPALIVE_ENABLED, default=DEFAULT_KEEPALIVE_ENABLED): bool,
+        vol.Required(
+            CONF_KEEPALIVE_INTERVAL, default=DEFAULT_KEEPALIVE_INTERVAL
+        ): vol.All(
+            vol.Coerce(int),
+            vol.Range(min=MIN_KEEPALIVE_INTERVAL, max=MAX_KEEPALIVE_INTERVAL),
+        ),
+        # Bilan « consommation de la maison » : productions hors batterie.
+        vol.Required(CONF_INCLUDE_BEEMBOXES, default=DEFAULT_INCLUDE_BEEMBOXES): bool,
+        vol.Optional(CONF_EXTRA_PRODUCTION, default=[]): EntitySelector(
+            EntitySelectorConfig(
+                domain=Platform.SENSOR,
+                device_class=SensorDeviceClass.POWER,
+                multiple=True,
+            )
+        ),
+    }
+)
 
-# Valeurs par défaut
-DEFAULT_FRESHNESS_WINDOW = 120
-DEFAULT_REST_POLL_INTERVAL = 120
-DEFAULT_ENABLE_INTERNAL_ENERGY = True
-DEFAULT_KEEPALIVE_ENABLED = True
-DEFAULT_KEEPALIVE_INTERVAL = 240
-DEFAULT_ENABLE_LIVE_MQTT = True
 
+class BeemOptionsFlowHandler(OptionsFlow):
+    """Réglages de l'intégration ; l'entrée est rechargée à l'enregistrement."""
 
-class BeemOptionsFlowHandler(config_entries.OptionsFlow):
-    def __init__(self, config_entry: config_entries.ConfigEntry) -> None:
-        """Initialize the options flow."""
-        self._entry = config_entry
-
-    async def async_step_init(self, user_input: dict[str, Any] | None = None):
-        """Manage the options."""
+    async def async_step_init(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
         if user_input is not None:
-            return self.async_create_entry(title="", data=user_input)
+            return self.async_create_entry(data=user_input)
 
-        options = self._entry.options
-
-        schema = vol.Schema(
-            {
-                vol.Optional(
-                    "freshness_window",
-                    default=options.get("freshness_window", DEFAULT_FRESHNESS_WINDOW),
-                ): vol.All(vol.Coerce(int), vol.Range(min=10, max=3600)),
-                vol.Optional(
-                    CONF_REST_POLL_INTERVAL,
-                    default=options.get(
-                        CONF_REST_POLL_INTERVAL, DEFAULT_REST_POLL_INTERVAL
-                    ),
-                ): vol.All(vol.Coerce(int), vol.Range(min=30, max=3600)),
-                vol.Optional(
-                    "enable_internal_energy",
-                    default=options.get(
-                        "enable_internal_energy", DEFAULT_ENABLE_INTERNAL_ENERGY
-                    ),
-                ): bool,
-                vol.Optional(
-                    "enable_backend_keepalive",
-                    default=options.get(
-                        "enable_backend_keepalive", DEFAULT_KEEPALIVE_ENABLED
-                    ),
-                ): bool,
-                vol.Optional(
-                    "backend_keepalive_interval",
-                    default=options.get(
-                        "backend_keepalive_interval", DEFAULT_KEEPALIVE_INTERVAL
-                    ),
-                ): vol.All(vol.Coerce(int), vol.Range(min=120, max=1800)),
-            }
+        return self.async_show_form(
+            step_id="init",
+            data_schema=self.add_suggested_values_to_schema(
+                OPTIONS_SCHEMA, self.config_entry.options
+            ),
         )
-
-        return self.async_show_form(step_id="init", data_schema=schema)

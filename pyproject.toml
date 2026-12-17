@@ -1,0 +1,18 @@
+[tool.ruff]
+# Home Assistant 2025.11 (minimum de hacs.json) tourne sous Python 3.13.
+target-version = "py313"
+
+[tool.ruff.lint]
+select = [
+    "ASYNC", # appels bloquants dans la boucle d'événements
+    "B",     # bugs probables (flake8-bugbear)
+    "E4",
+    "E7",
+    "E9",
+    "F",     # pyflakes
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+addopts = "--cov=custom_components.beem_energy --cov-report=term-missing"

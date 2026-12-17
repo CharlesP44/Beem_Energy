@@ -1,4 +1,7 @@
-pytest
-pytest-homeassistant-custom-component
-pytest-cov
-aiohttp
+# Dépendances de test, épinglées pour des résultats reproductibles.
+# pytest-homeassistant-custom-component fixe la version de Home Assistant,
+# de pytest et de pytest-cov ; Dependabot propose les mises à jour.
+pytest-homeassistant-custom-component==0.13.375
+# Dépendances de manifest.json (non installées par le plugin de test).
+beem-energy==1.0.0
+pandas==2.3.3

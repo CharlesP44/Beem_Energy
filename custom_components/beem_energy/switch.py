@@ -10,7 +10,6 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import DOMAIN
 from .coordinator import BeemCoordinator
-from .beem_api import set_battery_control_parameters
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -18,26 +17,15 @@ _LOGGER = logging.getLogger(__name__)
 async def async_setup_entry(
     hass: HomeAssistant, entry: ConfigEntry, async_add_entities: AddEntitiesCallback
 ):
-    entry_data = hass.data[DOMAIN][entry.entry_id]
-    coordinators_map = entry_data.get("coordinators")
+    coordinator: BeemCoordinator = entry.runtime_data.coordinator
 
     entities = []
-    if coordinators_map:
-        for coordinator in coordinators_map.values():
-            for serial, battery_data in coordinator.data.get("batteries_by_serial", {}).items():
-                if battery_id := battery_data.get("id"):
-                    entities.append(
-                        BeemAllowChargeFromGridSwitch(coordinator, serial, battery_id)
-                    )
-                    entities.append(BeemPreventDischargeSwitch(coordinator, serial, battery_id))
-    else:
-        coordinator: BeemCoordinator = entry_data.get("coordinator")
-        for serial, battery_data in coordinator.data.get("batteries_by_serial", {}).items():
-            if battery_id := battery_data.get("id"):
-                entities.append(
-                    BeemAllowChargeFromGridSwitch(coordinator, serial, battery_id)
-                )
-                entities.append(BeemPreventDischargeSwitch(coordinator, serial, battery_id))
+    for serial, battery_data in coordinator.data.get("batteries_by_serial", {}).items():
+        if battery_id := battery_data.get("id"):
+            entities.append(
+                BeemAllowChargeFromGridSwitch(coordinator, serial, battery_id)
+            )
+            entities.append(BeemPreventDischargeSwitch(coordinator, serial, battery_id))
 
     async_add_entities(entities)
 
@@ -70,25 +58,16 @@ class BaseBeemAdvancedSwitch(CoordinatorEntity[BeemCoordinator], SwitchEntity):
 
     async def _set_param(self, value: bool):
         """Envoie la mise à jour à l'API."""
-        try:
-            await set_battery_control_parameters(
-                self.coordinator.token_rest, self._battery_id, {self._api_key: value}
-            )
-            await self.coordinator.async_request_refresh()
-        except Exception as e:
-            _LOGGER.error(
-                "Erreur lors de la mise à jour du paramètre %s: %s",
-                self.entity_description.key,
-                e,
-            )
+        await self.coordinator.async_set_control_parameters(
+            self._battery_id, **{self._api_key: value}
+        )
 
 
 class BeemAllowChargeFromGridSwitch(BaseBeemAdvancedSwitch):
-    translation_key = "allow_charge_from_grid"
+    _attr_translation_key = "allow_charge_from_grid"
 
     def __init__(self, coordinator, serial, battery_id):
         super().__init__(coordinator, serial, battery_id)
-        self.object_id = f"{serial.lower()}_allow_charge_from_grid"
         self._attr_unique_id = f"beem_{self._serial}_allow_charge_from_grid"
         self._api_key = "allowChargeFromGrid"
 
@@ -104,11 +83,10 @@ class BeemAllowChargeFromGridSwitch(BaseBeemAdvancedSwitch):
 
 
 class BeemPreventDischargeSwitch(BaseBeemAdvancedSwitch):
-    translation_key = "prevent_discharge"
+    _attr_translation_key = "prevent_discharge"
 
     def __init__(self, coordinator, serial, battery_id):
         super().__init__(coordinator, serial, battery_id)
-        self.object_id = f"{serial.lower()}_prevent_discharge"
         self._attr_unique_id = f"beem_{self._serial}_prevent_discharge"
         self._api_key = "preventDischarge"
 

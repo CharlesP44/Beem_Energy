@@ -1,596 +1,350 @@
 # Copyright (c) 2025 CharlesP44
 # SPDX-License-Identifier: MIT
-import logging
-from datetime import timedelta
-from typing import Any, Dict
-import aiohttp
+"""Coordinator REST de l'intégration, basé sur BeemClient (pybeem)."""
+
 import asyncio
+import logging
 import time
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from datetime import timedelta
+from typing import Any
 
-from homeassistant.core import HomeAssistant
-from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
-
-from .const import DOMAIN, BASE_URL
-from .exceptions import BeemAuthError, BeemConnectionError
-from .utils.merge import merge_live_into_battery
-from datetime import datetime, timezone
-from .beem_api import (
-    get_devices,
-    get_tokens,
-    get_battery_live_data,
-    get_box_summary,
-    get_battery_control_parameters,
+from beem_energy import (
+    BeemAuthError,
+    BeemClient,
+    BeemDeviceTimeoutError,
+    BeemError,
+    BeemRateLimitError,
 )
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import ConfigEntryAuthFailed, HomeAssistantError
+from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
+from homeassistant.util import dt as dt_util
 
+from .const import CONF_REST_POLL_INTERVAL, DEFAULT_REST_POLL_INTERVAL, DOMAIN
+from .schedules import SCHEDULE_LABELS, Period, build_schedule_body
 
 _LOGGER = logging.getLogger(__name__)
 
-# Backoff constants
-BACKOFF_429_DELAY = 15 * 60  # 15 minutes for rate limit
-BACKOFF_5XX_BASE = 5  # Base delay for 5xx errors (seconds)
-BACKOFF_5XX_MAX = 300  # Max backoff (5 minutes)
-WARNING_THROTTLE_SECONDS = 60  # Throttle "cannot find serial" warning
+RATE_LIMIT_PAUSE = 15 * 60  # secondes
+# Temps maximal (s) accordé à la fermeture des flux au déchargement.
+STOP_STREAMS_TIMEOUT = 10
+# Attente entre deux relances de flux après une erreur serveur (5xx, réseau) :
+# 5 s, 10 s, 20 s… plafonnée à 5 min, remise à zéro au premier succès.
+STREAM_BACKOFF_BASE = 5
+STREAM_BACKOFF_MAX = 300
+# Délai minimal (s) entre deux relances réussies du flux d'une batterie quand
+# ses mesures MQTT restent figées (le contrôle de fraîcheur tourne toutes les 30 s).
+STREAM_RELAUNCH_INTERVAL = 120
 
 
-class BackoffState:
-    """Tracks backoff state for a specific resource (battery serial, energy switch ID, etc.)."""
-
-    def __init__(self):
-        self.retry_count = 0
-        self.next_allowed_time = 0.0
-        self.last_warning_time = 0.0
-
-    def is_allowed(self, now: float) -> bool:
-        """Check if operation is allowed (backoff expired)."""
-        return now >= self.next_allowed_time
-
-    def can_warn(self, now: float) -> bool:
-        """Check if warning should be logged (throttled)."""
-        if now - self.last_warning_time >= WARNING_THROTTLE_SECONDS:
-            self.last_warning_time = now
-            return True
-        return False
-
-    def handle_429(self, now: float):
-        """Handle 429 (rate limit) error."""
-        self.retry_count += 1
-        self.next_allowed_time = now + BACKOFF_429_DELAY
-        _LOGGER.warning(
-            "Rate limit (429) hit. Backing off for %d seconds until %.1f",
-            BACKOFF_429_DELAY,
-            self.next_allowed_time,
-        )
-
-    def handle_5xx(self, now: float):
-        """Handle 5xx server errors with exponential backoff."""
-        delay = min(BACKOFF_5XX_BASE * (2 ** self.retry_count), BACKOFF_5XX_MAX)
-        self.next_allowed_time = now + delay
-        self.retry_count += 1
-        _LOGGER.warning(
-            "Server error (5xx). Exponential backoff: attempt %d, waiting %d seconds",
-            self.retry_count,
-            delay,
-        )
-
-    def reset(self):
-        """Reset backoff state on success."""
-        self.retry_count = 0
-        self.next_allowed_time = 0.0
-
+def beem_message(err: BeemError) -> str:
+    """Explication de Beem (title, details) si l'API en donne une, sinon l'erreur."""
+    return getattr(err, "api_message", None) or str(err)
 
 
 class BeemCoordinator(DataUpdateCoordinator):
-    """Coordonne le polling REST pour les appareils Beem (batteries, etc.)."""
+    """Coordonne le polling REST pour les appareils Beem (batteries, etc.).
+
+    L'authentification (login, renouvellement, 401, 429) est entièrement gérée
+    par BeemClient : le coordinator ne manipule plus de token.
+    """
 
     def __init__(
-        self,
-        hass: HomeAssistant,
-        config_entry,
-        token_rest: str,
-        email: str,
-        password: str,
-        house_id: str | None = None,
+        self, hass: HomeAssistant, config_entry: ConfigEntry, client: BeemClient
     ):
-        poll_seconds = int(config_entry.options.get("rest_poll_interval", 120))
+        poll_seconds = int(
+            config_entry.options.get(
+                CONF_REST_POLL_INTERVAL, DEFAULT_REST_POLL_INTERVAL
+            )
+        )
         super().__init__(
             hass,
             _LOGGER,
-            name=f"{DOMAIN}_{email}",
+            config_entry=config_entry,
+            name=f"{DOMAIN}_{config_entry.entry_id}",
             update_interval=timedelta(seconds=poll_seconds),
         )
-        self.hass = hass
-        self.config_entry = config_entry
-        self.token_rest = token_rest
-        self.email = email
-        self.password = password
-        self.es_id: int | None = None
-        self.house_id: str | None = str(house_id) if house_id is not None else None
+        self.client = client
+        self.email = config_entry.data.get("email")
 
-        # Créé le clientId de session de data-stream, une seule fois au démarrage
-        # de HA. Il identifie le client (cette instance HA) et est partagé entre
-        # batteries et EnergySwitch. Une session Beem dure 30 minutes et est
-        # prolongée de 30 minutes à chaque appel POST data-stream portant le
-        # même clientId.
-        startup_ts = int(datetime.now(timezone.utc).timestamp())
-        self._stream_client_id = f"ha-stream-{config_entry.entry_id}-{startup_ts}"
-
-        self.data: Dict[str, Any] = {}
-        self.batteries_by_serial: Dict[str, Dict[str, Any]] = {}
-        self.solar_equipments_by_mppt: Dict[str, Dict[str, Any]] = {}
-        self.solar_equipments_by_serial: Dict[str, list[Dict[str, Any]]] = {}
-        self.beemboxes_by_id: Dict[str, Dict[str, Any]] = {}
-        self.energyswitch_by_serial: Dict[str, Dict[str, Dict[str, Any]]] = {}
+        self.data: dict[str, Any] = {}
+        self.batteries_by_serial: dict[str, dict[str, Any]] = {}
+        self.beemboxes_by_id: dict[str, dict[str, Any]] = {}
+        self.beemboxes_summary_by_id: dict[str, dict[str, Any]] = {}
+        # Numéro de série de l'EnergySwitch, casse d'origine (topics MQTT
+        # sensibles à la casse).
         self.es_serial: str | None = None
+        self.es_ids: list[int] = []
+        # Après un HTTP 429, les keep-alive se taisent jusqu'à cette heure
+        # (time.time()) pour ne pas prolonger le blocage de l'API.
+        self._paused_until = 0.0
+        # Dernier HTTP 429 reçu (pour la notification au démarrage).
+        self.last_rate_limit: BeemRateLimitError | None = None
+        # Backoff exponentiel des relances de flux, par numéro de série :
+        # (nombre d'échecs successifs, prochaine tentative en time.time()).
+        self._stream_backoff: dict[str, tuple[int, float]] = {}
 
-        # Backoff state management
-        self._backoff_streaming_by_serial: Dict[str, BackoffState] = {}
-        self._backoff_keepalive_es = BackoffState()
-        self._backoff_serial_warning = BackoffState()
+    def pause_after_rate_limit(self, err: BeemRateLimitError) -> None:
+        """Suspend les appels de l'intégration après un HTTP 429."""
+        delay = max(float(err.retry_after or 0), RATE_LIMIT_PAUSE)
+        self._paused_until = time.time() + delay
+        self.last_rate_limit = err
+        _LOGGER.warning("API Beem limitée (HTTP 429) : appels suspendus %d s", delay)
 
-    async def _async_update_data(self):
-        """
-        Récupère les données REST périodiques.
-        En cas d'erreur 401 (token expiré), tente de rafraîchir les tokens et de réessayer.
+    @property
+    def paused(self) -> bool:
+        return time.time() < self._paused_until
+
+    @property
+    def pause_remaining(self) -> float:
+        """Secondes restantes de la pause qui suit un HTTP 429 (0 sinon)."""
+        return max(0.0, self._paused_until - time.time())
+
+    def _rate_limited(self, message: str) -> UpdateFailed:
+        """UpdateFailed qui reporte le prochain essai à la fin de la pause.
+
+        Home Assistant décale alors le poll suivant et, au démarrage, le
+        nouvel essai de l'entrée (2026.12 et suivants), au lieu de réessayer
+        après 5 s, 10 s, 20 s… pendant le blocage.
         """
         try:
-            return await self._fetch_data_with_token(self.token_rest)
-        except BeemAuthError:
-            _LOGGER.info(
-                "Token REST expiré pour %s. Tentative de rafraîchissement.", self.email
+            return UpdateFailed(message, retry_after=self.pause_remaining)
+        except TypeError:  # Home Assistant sans retry_after sur UpdateFailed
+            return UpdateFailed(message)
+
+    async def _async_update_data(self) -> dict[str, Any]:
+        """Récupère et normalise les données REST via BeemClient.get_snapshot."""
+        if self.paused:
+            # Pas d'appel pendant la pause qui suit un HTTP 429.
+            raise self._rate_limited(
+                "API Beem limitée (HTTP 429) : nouvel essai après la pause"
             )
-            try:
-                new_tokens = await get_tokens(
-                    self.hass, self.config_entry, self.email, self.password
-                )
-                self.token_rest = new_tokens["access_token"]
-
-                entry_data = dict(self.config_entry.data)
-                entry_data["access_token"] = self.token_rest
-                self.hass.config_entries.async_update_entry(
-                    self.config_entry, data=entry_data
-                )
-
-                _LOGGER.info(
-                    "Tokens rafraîchis avec succès pour %s. Nouvelle tentative de récupération des données.",
-                    self.email,
-                )
-
-                return await self._fetch_data_with_token(self.token_rest)
-            except (BeemAuthError, BeemConnectionError) as err:
-                raise UpdateFailed(
-                    f"Impossible de rafraîchir les tokens ou de se connecter après expiration: {err}"
-                )
-        except (BeemConnectionError, Exception) as err:
-            raise UpdateFailed(
-                f"Erreur inattendue lors de la mise à jour des données REST Beem : {err}"
-            )
-
-    async def _fetch_data_with_token(self, token: str):
-        """Logique de récupération et de normalisation des données."""
-        _LOGGER.debug("Début du rafraîchissement des données REST.")
-
         try:
-            _LOGGER.debug("Appel à get_devices et get_box_summary en parallèle.")
-            devices_payload, box_summary_data = await asyncio.gather(
-                get_devices(token), get_box_summary(token)
+            snapshot = await self.client.get_snapshot(
+                tz=dt_util.get_time_zone(self.hass.config.time_zone)
             )
-            _LOGGER.debug(
-                "Données brutes reçues. devices_payload: %s, box_summary_data: %s",
-                bool(devices_payload),
-                bool(box_summary_data),
-            )
+        except BeemAuthError as err:
+            raise ConfigEntryAuthFailed(f"Identifiants Beem refusés : {err}") from err
+        except BeemRateLimitError as err:
+            self.pause_after_rate_limit(err)
+            raise self._rate_limited(f"API Beem limitée (HTTP 429) : {err}") from err
+        except BeemError as err:
+            raise UpdateFailed(f"Erreur API Beem : {err}") from err
 
-            self.batteries_by_serial = {}
-            self.solar_equipments_by_mppt = {}
-            self.solar_equipments_by_serial = {}
-            self.beemboxes_by_id = {}
-            self.beemboxes_summary_by_id = {}
+        self.batteries_by_serial = snapshot["batteries_by_serial"]
+        self.beemboxes_by_id = snapshot["beemboxes_by_id"]
+        self.beemboxes_summary_by_id = snapshot["beemboxes_summary_by_id"]
+        self.es_serial = snapshot.get("energyswitch_serial")
+        self.es_ids = [
+            int(es["id"]) for es in snapshot.get("energyswitches") or [] if es.get("id")
+        ]
 
-            beemboxes_list = []
-            solar_equipments_list = []
-            main_battery_serial = None
-            main_battery = {}
-
-            if box_summary_data:
-                self.beemboxes_summary_by_id = {
-                    str(summary.get("boxId")): summary
-                    for summary in box_summary_data
-                    if summary.get("boxId")
-                }
-                _LOGGER.debug(
-                    "%d résumés de BeemBox traités.", len(self.beemboxes_summary_by_id)
-                )
-
-            if devices_payload:
-                batteries = devices_payload.get("batteries", []) or []
-                energyswitches = devices_payload.get("energySwitches", []) or []
-
-                # Si un house_id est fourni pour ce coordinator, ne garder que les appareils appartenant à cette maison
-                if self.house_id:
-                    try:
-                        batteries = [b for b in batteries if str(b.get("houseId") or b.get("house_id") or "") == str(self.house_id)]
-                    except Exception:
-                        batteries = batteries
-                    try:
-                        energyswitches = [e for e in energyswitches if str(e.get("houseId") or e.get("house_id") or "") == str(self.house_id)]
-                    except Exception:
-                        energyswitches = energyswitches
-
-                energyswitch_serial = (
-                    energyswitches[0].get("serialNumber") if energyswitches else None
-                )
-                # Stocker l'ID de l'EnergySwitch pour le keep-alive
-                if energyswitches and energyswitches[0].get("id"):
-                    self.es_id = energyswitches[0].get("id")
-
-                if isinstance(energyswitch_serial, str) and energyswitch_serial.strip():
-                    self.es_serial = energyswitch_serial.strip().upper()
-
-                if batteries:
-                    _LOGGER.debug("Traitement de %d batterie(s).", len(batteries))
-                    for bat in batteries:
-                        serial_orig = str(bat.get("serialNumber") or "").strip()
-                        serial = serial_orig.upper()
-                        if not serial:
-                            continue
-
-                        bat_data = dict(bat)
-                        battery_id = bat.get("id")
-                        if battery_id:
-                            live_raw, control_params = await asyncio.gather(
-                                get_battery_live_data(token, battery_id),
-                                get_battery_control_parameters(token, battery_id),
-                            )
-                            if live_raw:
-                                bat_data = merge_live_into_battery(bat_data, live_raw)
-                            bat_data["control_parameters"] = control_params
-
-                        self.batteries_by_serial[serial] = bat_data
-                        if main_battery_serial is None:
-                            main_battery_serial = serial
-                            main_battery = bat_data
-
-                        for equip in bat.get("solarEquipments", []) or []:
-                            equip_dict = dict(equip)
-                            mppt_id = equip_dict.get("mpptId")
-                            if mppt_id:
-                                self.solar_equipments_by_mppt[f"{serial}_{mppt_id}"] = (
-                                    equip_dict
-                                )
-                            solar_equipments_list.append(equip_dict)
-                        self.solar_equipments_by_serial[serial] = solar_equipments_list
-
-                        for box in bat.get("beemboxes", []) or []:
-                            box_dict = dict(box)
-                            box_id = box_dict.get("id")
-                            if box_id and str(box_id) not in self.beemboxes_by_id:
-                                self.beemboxes_by_id[str(box_id)] = box_dict
-                                beemboxes_list.append(box_dict)
-
-                top_level_beemboxes = devices_payload.get("beemboxes", []) or []
-                if self.house_id:
-                    try:
-                        top_level_beemboxes = [b for b in top_level_beemboxes if str(b.get("houseId") or b.get("house_id") or "") == str(self.house_id)]
-                    except Exception:
-                        top_level_beemboxes = top_level_beemboxes
-                if top_level_beemboxes:
-                    _LOGGER.debug(
-                        "Traitement de %d BeemBox de haut niveau.",
-                        len(top_level_beemboxes),
-                    )
-                    for box in top_level_beemboxes:
-                        box_dict = dict(box)
-                        box_id = box_dict.get("id")
-                        if box_id and str(box_id) not in self.beemboxes_by_id:
-                            self.beemboxes_by_id[str(box_id)] = box_dict
-                            beemboxes_list.append(box_dict)
-
-            self.data = {
-                "battery": main_battery,
-                "main_battery_serial": main_battery_serial,
-                "batteries": batteries or [],
-                "batteries_by_serial": self.batteries_by_serial,
-                "energyswitch_serial": self.es_serial or energyswitch_serial,
-                "energyswitch_by_serial": self.energyswitch_by_serial,
-                "solar_equipments": solar_equipments_list,
-                "solar_equipments_by_serial": self.solar_equipments_by_serial,
-                "solar_equipments_by_mppt": self.solar_equipments_by_mppt,
-                "beemboxes": beemboxes_list,
-                "beemboxes_by_id": self.beemboxes_by_id,
-                "beemboxes_summary_by_id": self.beemboxes_summary_by_id,
-            }
-
-            _LOGGER.debug(
-                "Données REST normalisées (main=%s), batteries=%d, beemboxes=%d, summaries=%d",
-                main_battery_serial,
-                len(self.batteries_by_serial),
-                len(self.beemboxes_by_id),
-                len(self.beemboxes_summary_by_id),
-            )
-            return self.data
-
-        except Exception as err:
-            _LOGGER.error(
-                "Erreur critique inattendue dans _fetch_data_with_token: %s",
-                err,
-                exc_info=True,
-            )
-            raise
-
-    async def async_keepalive(self, now=None):
-        """Keepalive REST qui imite la séquence de l'app Beem pour maintenir le flux de données actif."""
-        _LOGGER.debug("[REST][keepalive] Démarrage du keep-alive...")
-
-        if not self.token_rest:
-            _LOGGER.warning("[REST][keepalive] Token REST non disponible, abandon.")
-            return
-
-        all_battery_ids: set[str] = set()
-        coordinator_data = self.data or {}
-
-        if coordinator_data.get("batteries_by_serial"):
-            for bat_data in coordinator_data["batteries_by_serial"].values():
-                if isinstance(bat_data, dict) and bat_data.get("id"):
-                    all_battery_ids.add(str(bat_data["id"]))
-
-        if not all_battery_ids:
-            _LOGGER.debug(
-                "[REST][keepalive] Aucun ID de batterie trouvé. Tentative de rafraîchissement global."
-            )
-            try:
-                await self.async_request_refresh()
-            except Exception as e:
-                _LOGGER.warning(
-                    "[REST][keepalive] Échec du rafraîchissement global de secours: %s",
-                    e,
-                )
-            return
-
-        headers = {
-            "Authorization": f"Bearer {self.token_rest}",
-            "Accept": "application/json",
-        }
-        client_id = self._stream_client_id
-
+        self.data = snapshot
         _LOGGER.debug(
-            "[REST][keepalive] IDs à maintenir actifs : %s", list(all_battery_ids)
+            "Données REST normalisées (main=%s), batteries=%d, beemboxes=%d, summaries=%d",
+            snapshot.get("main_battery_serial"),
+            len(self.batteries_by_serial),
+            len(self.beemboxes_by_id),
+            len(self.beemboxes_summary_by_id),
+        )
+        return self.data
+
+    def battery_ids(self) -> list[int]:
+        return sorted(
+            int(bat["id"])
+            for bat in self.batteries_by_serial.values()
+            if isinstance(bat, dict) and bat.get("id")
         )
 
-        async with aiohttp.ClientSession(headers=headers) as session:
-            for battery_id in sorted(all_battery_ids):
-                try:
-                    live_data_url = f"{BASE_URL}/batteries/{battery_id}/live-data"
-                    async with session.get(live_data_url) as resp:
-                        _LOGGER.debug(
-                            "[REST][keepalive] Appel GET %s/live-data -> Status %d",
-                            battery_id,
-                            resp.status,
-                        )
-                        await resp.text()
+    async def async_set_control_parameters(
+        self, battery_id: int, **changes: Any
+    ) -> None:
+        """Modifie des paramètres de contrôle puis rafraîchit les données.
 
-                    data_stream_url = f"{BASE_URL}/batteries/{battery_id}/data-stream"
-                    params = {"clientId": client_id}
-                    async with session.post(data_stream_url, params=params) as resp:
-                        _LOGGER.debug(
-                            "[REST][keepalive] Appel POST %s/data-stream -> Status %d",
-                            battery_id,
-                            resp.status,
-                        )
-                        await resp.text()
+        BeemClient renvoie l'objet complet (comme l'app Beem) en fusionnant
+        les changements avec les paramètres actuels.
+        """
+        try:
+            await self.client.update_battery_control_parameters(
+                int(battery_id), **changes
+            )
+        except BeemDeviceTimeoutError as err:
+            raise HomeAssistantError(
+                "La batterie n'a pas répondu à temps, vérifiez sa connexion Internet."
+            ) from err
+        except BeemError as err:
+            raise HomeAssistantError(
+                f"Impossible de modifier la batterie : {beem_message(err)}"
+            ) from err
+        finally:
+            await self.async_request_refresh()
 
-                except aiohttp.ClientError as e:
-                    _LOGGER.warning(
-                        "[REST][keepalive] Erreur réseau lors du maintien de la session pour l'ID %s: %s",
-                        battery_id,
-                        e,
-                    )
-                except Exception as e:
-                    _LOGGER.error(
-                        "[REST][keepalive] Erreur inattendue pour l'ID %s: %s",
-                        battery_id,
-                        e,
-                        exc_info=True,
-                    )
+    async def async_set_schedule(
+        self, battery_id: int, key: str, periods: list[Period]
+    ) -> None:
+        """Remplace les plages d'un planning, le reste des réglages inchangé.
 
-        _LOGGER.debug("[REST][keepalive] Cycle de maintien de session terminé.")
+        Les paramètres sont relus juste avant l'envoi : les plages de l'autre
+        planning servent au contrôle des chevauchements, qui a lieu avant tout
+        appel d'écriture.
+        """
+        if self.paused:
+            raise HomeAssistantError(
+                "API Beem limitée (HTTP 429) : réessayez dans quelques minutes."
+            )
+        try:
+            current = await self.client.get_battery_control_parameters(int(battery_id))
+            body = build_schedule_body(current, key, periods)
+            await self.client.set_battery_control_parameters(int(battery_id), body)
+        except BeemRateLimitError as err:
+            self.pause_after_rate_limit(err)
+            raise HomeAssistantError(
+                "API Beem limitée (HTTP 429) : réessayez dans quelques minutes."
+            ) from err
+        except BeemDeviceTimeoutError as err:
+            raise HomeAssistantError(
+                "La batterie n'a pas répondu à temps, vérifiez sa connexion Internet."
+            ) from err
+        except BeemError as err:
+            raise HomeAssistantError(
+                f"Beem a refusé le planning de {SCHEDULE_LABELS[key]} : "
+                f"{beem_message(err)}"
+            ) from err
+        await self.async_request_refresh()
+
+    async def async_set_led_brightness(self, battery_id: int, brightness: str) -> None:
+        try:
+            await self.client.set_battery_led_brightness(int(battery_id), brightness)
+        except BeemDeviceTimeoutError as err:
+            raise HomeAssistantError(
+                "La batterie n'a pas répondu à temps, vérifiez sa connexion Internet."
+            ) from err
+        except BeemError as err:
+            raise HomeAssistantError(
+                f"Impossible de changer la luminosité LED : {beem_message(err)}"
+            ) from err
+
+    async def async_keepalive(self, now=None) -> None:
+        """Maintient les flux de données des batteries ouverts, comme l'app Beem."""
+        if self.paused:
+            return
+        battery_ids = self.battery_ids()
+        if not battery_ids:
+            _LOGGER.debug(
+                "[keepalive] Aucune batterie connue, rafraîchissement global."
+            )
+            await self.async_request_refresh()
+            return
+        try:
+            # Seul le POST data-stream prolonge le flux : les mesures viennent
+            # déjà du poll REST.
+            results = await self.client.keep_alive(battery_ids, fetch_live_data=False)
+        except BeemRateLimitError as err:
+            self.pause_after_rate_limit(err)
+            return
+        except BeemError as err:
+            _LOGGER.warning("[keepalive] Échec du maintien des flux : %s", err)
+            return
+        _LOGGER.debug("[keepalive] Résultat : %s", results)
 
     async def async_ensure_streaming(self, serial: str) -> bool:
-        """S'assure que le flux de données MQTT est actif pour une batterie spécifique."""
-        _LOGGER.debug(
-            "[STREAMING] Demande de maintien du flux pour le serial %s", serial
-        )
-        if not self.token_rest or not serial:
+        """S'assure que le flux MQTT est actif pour une batterie donnée."""
+        if self.paused:
             return False
-
-        battery_data = self.batteries_by_serial.get(serial.upper())
-        if not battery_data or not battery_data.get("id"):
+        key = (serial or "").upper()
+        failures, retry_at = self._stream_backoff.get(key, (0, 0.0))
+        if time.time() < retry_at:
+            return False
+        battery = self.batteries_by_serial.get(key)
+        if not battery or not battery.get("id"):
+            _LOGGER.warning("[STREAMING] ID introuvable pour le serial %s", serial)
+            return False
+        try:
+            await self.client.ensure_battery_streaming(int(battery["id"]))
+        except BeemAuthError as err:
+            _LOGGER.warning("[STREAMING] Authentification refusée : %s", err)
+            return False
+        except BeemRateLimitError as err:
+            self.pause_after_rate_limit(err)
+            return False
+        except BeemError as err:
+            failures += 1
+            delay = min(STREAM_BACKOFF_BASE * 2 ** (failures - 1), STREAM_BACKOFF_MAX)
+            self._stream_backoff[key] = (failures, time.time() + delay)
             _LOGGER.warning(
-                "[STREAMING] Impossible de trouver l'ID pour le serial %s", serial
-            )
-            return False
-
-        battery_id = battery_data["id"]
-
-        client_id = self._stream_client_id
-        headers = {
-            "Authorization": f"Bearer {self.token_rest}",
-            "Accept": "application/json",
-        }
-        data_stream_url = f"{BASE_URL}/batteries/{battery_id}/data-stream"
-        params = {"clientId": client_id}
-
-        try:
-            async with aiohttp.ClientSession(headers=headers) as session:
-                async with session.post(data_stream_url, params=params) as resp:
-                    if resp.status in (200, 201):
-                        _LOGGER.debug(
-                            "[STREAMING] Maintien du flux OK pour %s (status %d)",
-                            serial,
-                            resp.status,
-                        )
-                        return True
-                    else:
-                        _LOGGER.warning(
-                            "[STREAMING] Échec du maintien du flux pour %s (status %d)",
-                            serial,
-                            resp.status,
-                        )
-                        return False
-        except Exception as e:
-            _LOGGER.error(
-                "[STREAMING] Erreur lors du maintien du flux pour %s: %s", serial, e
-            )
-            return False
-
-    async def async_ensure_streaming(self, serial: str) -> bool:
-        """S'assure que le flux de données MQTT est actif pour une batterie spécifique."""
-        _LOGGER.debug(
-            "[STREAMING] Demande de maintien du flux pour le serial %s", serial
-        )
-        
-        # Get or create backoff state for this serial
-        if serial not in self._backoff_streaming_by_serial:
-            self._backoff_streaming_by_serial[serial] = BackoffState()
-        
-        backoff = self._backoff_streaming_by_serial[serial]
-        now = time.time()
-        
-        # Check if backoff period is still active
-        if not backoff.is_allowed(now):
-            _LOGGER.debug(
-                "[STREAMING] Backoff actif pour %s, réessai en %.1f secondes",
+                "[STREAMING] Échec du maintien du flux pour %s (nouvel essai dans %d s) : %s",
                 serial,
-                backoff.next_allowed_time - now,
+                delay,
+                err,
             )
             return False
-        
-        if not self.token_rest or not serial:
-            return False
+        # Succès : compteur d'échecs à zéro, et pas d'autre relance avant
+        # STREAM_RELAUNCH_INTERVAL même si les mesures restent figées.
+        self._stream_backoff[key] = (0, time.time() + STREAM_RELAUNCH_INTERVAL)
+        return True
 
-        battery_data = self.batteries_by_serial.get(serial.upper())
-        if not battery_data or not battery_data.get("id"):
-            if self._backoff_serial_warning.can_warn(now):
-                _LOGGER.warning(
-                    "[STREAMING] Impossible de trouver l'ID pour le serial %s", serial
+    async def async_stop_streams(self) -> None:
+        """Ferme les flux de données ouverts, comme l'app Beem en partant.
+
+        Appelé au déchargement : rien n'est fait pendant une pause 429, et une
+        erreur ou une API lente ne bloque pas le déchargement.
+        """
+        if self.paused:
+            return
+        calls = [self.client.stop_battery_streaming(i) for i in self.battery_ids()]
+        calls += [self.client.stop_energy_switch_streaming(i) for i in self.es_ids]
+        if not calls:
+            return
+        try:
+            async with asyncio.timeout(STOP_STREAMS_TIMEOUT):
+                results = await asyncio.gather(*calls, return_exceptions=True)
+        except TimeoutError:
+            _LOGGER.debug("[STREAMING] Fermeture des flux trop lente, abandonnée")
+            return
+        for result in results:
+            if isinstance(result, BaseException):
+                _LOGGER.debug(
+                    "[STREAMING] Échec de la fermeture d'un flux : %s", result
                 )
-            return False
 
-        battery_id = battery_data["id"]
-
-        client_id = self._stream_client_id
-        headers = {
-            "Authorization": f"Bearer {self.token_rest}",
-            "Accept": "application/json",
-        }
-        data_stream_url = f"{BASE_URL}/batteries/{battery_id}/data-stream"
-        params = {"clientId": client_id}
-
-        try:
-            async with aiohttp.ClientSession(headers=headers) as session:
-                async with session.post(data_stream_url, params=params) as resp:
-                    if resp.status in (200, 201):
-                        _LOGGER.debug(
-                            "[STREAMING] Maintien du flux OK pour %s (status %d)",
-                            serial,
-                            resp.status,
-                        )
-                        backoff.reset()
-                        return True
-                    elif resp.status == 429:
-                        backoff.handle_429(now)
-                        return False
-                    elif resp.status >= 500:
-                        backoff.handle_5xx(now)
-                        return False
-                    else:
-                        _LOGGER.warning(
-                            "[STREAMING] Échec du maintien du flux pour %s (status %d)",
-                            serial,
-                            resp.status,
-                        )
-                        return False
-        except Exception as e:
-            _LOGGER.error(
-                "[STREAMING] Erreur lors du maintien du flux pour %s: %s", serial, e
-            )
-            return False
-
-    async def async_keepalive_es(self, now=None):
-        """Initie ou maintient le flux de données MQTT pour l'EnergySwitch via l'endpoint data-stream."""
-        if not self.es_id or not self.token_rest:
-            _LOGGER.debug(
-                "[KEEP-ALIVE ES] Annulé (ID de l'EnergySwitch ou token REST manquant)."
-            )
+    async def async_keepalive_es(self, now=None) -> None:
+        """Maintient le flux de données de chaque EnergySwitch."""
+        if not self.es_ids or self.paused:
             return
-
-        # Backoff check
-        now_ts = time.time()
-        if not self._backoff_keepalive_es.is_allowed(now_ts):
-            _LOGGER.debug(
-                "[KEEP-ALIVE ES] Backoff actif, réessai en %.1f secondes",
-                self._backoff_keepalive_es.next_allowed_time - now_ts,
-            )
-            return
-
-        _LOGGER.debug(
-            "[KEEP-ALIVE ES] Maintien du flux de données pour l'ID %s.", self.es_id
-        )
-
-        url = f"{BASE_URL}/energy-switches/{self.es_id}/data-stream"
-        headers = {
-            "Authorization": f"Bearer {self.token_rest}",
-            "Accept": "application/json",
-        }
-        client_id = self._stream_client_id
-        params = {"clientId": client_id}
-
         try:
-            async with aiohttp.ClientSession(headers=headers) as session:
-                async with session.post(url, params=params) as resp:
-                    if resp.status in (200, 201):
-                        _LOGGER.debug(
-                            "[KEEP-ALIVE ES] Maintien du flux réussi (status %d) pour l'ID %s.",
-                            resp.status,
-                            self.es_id,
-                        )
-                        self._backoff_keepalive_es.reset()
-                    elif resp.status == 429:
-                        self._backoff_keepalive_es.handle_429(now_ts)
-                    elif resp.status >= 500:
-                        self._backoff_keepalive_es.handle_5xx(now_ts)
-                    else:
-                        _LOGGER.warning(
-                            "[KEEP-ALIVE ES] Échec du maintien du flux (status %d) pour l'ID %s.",
-                            resp.status,
-                            self.es_id,
-                        )
-                    await resp.text()
-        except Exception as e:
-            _LOGGER.error(
-                "[KEEP-ALIVE ES] Erreur inattendue lors du maintien du flux pour l'ID %s: %s",
-                self.es_id,
-                e,
-                exc_info=True,
-            )
+            results = await self.client.keep_alive(energy_switch_ids=self.es_ids)
+        except BeemRateLimitError as err:
+            self.pause_after_rate_limit(err)
+            return
+        except BeemError as err:
+            _LOGGER.warning("[KEEP-ALIVE ES] Échec : %s", err)
+            return
+        _LOGGER.debug("[KEEP-ALIVE ES] Résultat : %s", results)
 
 
-def _coordinator_key(entry_id: str, house_id: str | None = None) -> str:
-    base = f"beem_coordinator_{entry_id}"
-    if house_id:
-        return f"{base}_{house_id}"
-    return base
+@dataclass
+class BeemRuntimeData:
+    """État d'une entrée de configuration (entry.runtime_data)."""
+
+    client: BeemClient
+    coordinator: BeemCoordinator
+    user_id: str | None
+    client_id: str | None
+    batteries: list[dict[str, Any]]
+    energyswitch_serial: str | None
+    energyswitch_serials: list[str]
+    mqtt_session: Any = None
+    cloud_mqtt_connected: bool = False
+    # État en ligne de chaque EnergySwitch, par numéro de série (minuscules).
+    brain_state: dict[str, bool] = field(default_factory=dict)
+    # Nombre de contrôles successifs sans données MQTT fraîches, par batterie.
+    stale_counts: dict[str, int] = field(default_factory=dict)
+    # Désabonnements (minuteurs, attente du démarrage) appelés au déchargement.
+    unsubs: list[Callable[[], None]] = field(default_factory=list)
+    unloading: bool = False
 
 
-async def get_beem_coordinator(hass, config_entry, token_rest, email, password, house_id: str | None = None):
-    key = _coordinator_key(config_entry.entry_id, house_id)
-    if key not in hass.data:
-        hass.data[key] = BeemCoordinator(hass, config_entry, token_rest, email, password, house_id=house_id)
-        await hass.data[key].async_config_entry_first_refresh()
-    return hass.data[key]
-
-def async_remove_beem_coordinator(hass, entry_id: str) -> None:
-    """Retire le(s) coordinator(s) mis en cache pour éviter une instance fantôme après reload."""
-    prefix = f"beem_coordinator_{entry_id}"
-    for key in list(hass.data.keys()):
-        if str(key).startswith(prefix):
-            hass.data.pop(key, None)
+type BeemConfigEntry = ConfigEntry[BeemRuntimeData]

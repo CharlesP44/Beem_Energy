@@ -1,19 +1,52 @@
-from unittest.mock import patch, AsyncMock
-
+import pytest
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 
-async def test_selects_state_and_actions(hass: HomeAssistant, setup_integration):
-    """Test l'état initial des entités select et leurs actions."""
-    mode_select_id = "select.batterie_beem_b123_mode_de_la_batterie" # Note: l'ID peut varier si vous ajoutez un object_id
-    power_select_id = "select.b123_charge_power"
+from beem_energy import BeemDeviceTimeoutError
 
-    # Vérifie l'état initial
-    assert hass.states.get(mode_select_id).state == "advanced"
-    assert hass.states.get(power_select_id).state == "1000"
+from .conftest import SERIAL
+from .helpers import entity_id
 
-    # Test de l'action 'select_option'
-    with patch("custom_components.beem_energy.select.set_battery_control_parameters", new=AsyncMock()) as mock_api_call:
+UID = SERIAL.lower()
+
+
+async def test_selects_state_and_actions(
+    hass: HomeAssistant, setup_integration, mock_client
+):
+    mode = entity_id(hass, "select", f"beem_{UID}_mode")
+    power = entity_id(hass, "select", f"beem_{UID}_charge_power")
+
+    assert hass.states.get(mode).state == "advanced"
+    assert hass.states.get(power).state == "1000"
+
+    await hass.services.async_call(
+        "select", "select_option", {"entity_id": mode, "option": "auto"}, blocking=True
+    )
+    mock_client.update_battery_control_parameters.assert_awaited_once_with(
+        42, mode="auto"
+    )
+
+    mock_client.update_battery_control_parameters.reset_mock()
+    await hass.services.async_call(
+        "select", "select_option", {"entity_id": power, "option": "2500"}, blocking=True
+    )
+    mock_client.update_battery_control_parameters.assert_awaited_once_with(
+        42, chargeFromGridMaxPower=2500
+    )
+
+
+async def test_select_device_timeout_is_reported(
+    hass: HomeAssistant, setup_integration, mock_client
+):
+    """Un HTTP 424 (batterie injoignable) remonte une erreur lisible."""
+    mode = entity_id(hass, "select", f"beem_{UID}_mode")
+    mock_client.update_battery_control_parameters.side_effect = BeemDeviceTimeoutError(
+        "424"
+    )
+    with pytest.raises(HomeAssistantError, match="pas répondu"):
         await hass.services.async_call(
-            "select", "select_option", {"entity_id": mode_select_id, "option": "auto"}, blocking=True
+            "select",
+            "select_option",
+            {"entity_id": mode, "option": "pause"},
+            blocking=True,
         )
-        mock_api_call.assert_called_once_with("fake_token", 42, {"mode": "auto"})

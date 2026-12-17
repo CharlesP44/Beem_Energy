@@ -1,127 +1,198 @@
 # Copyright (c) 2025 CharlesP44
 # SPDX-License-Identifier: MIT
-from typing import Any, Dict
+"""Diagnostics : seules les clés listées ici sont exportées (liste blanche)."""
 
+import re
+from typing import Any
+
+from homeassistant.components.diagnostics import async_redact_data
 from homeassistant.core import HomeAssistant
-from homeassistant.config_entries import ConfigEntry
 
-from .const import DOMAIN
+from .coordinator import BeemConfigEntry
+
+# Identifiants masqués, même s'ils sont demandés plus bas.
+TO_REDACT = {"email", "user_id", "client_id"}
+
+BATTERY_FIELDS = (
+    "id",
+    "firmwareVersion",
+    "workingModeLabel",
+    "soc",
+    "globalSoh",
+    "numberOfCycles",
+    "numberOfModules",
+    "capacityInKwh",
+    "maxPower",
+    "isBatteryWorkingModeOk",
+    "isBatteryInBackupMode",
+    "lastKnownMeasureDate",
+    "batteryPower",
+    "solarPower",
+    "meterPower",
+    "inverterPower",
+    "mppt1Power",
+    "mppt2Power",
+    "mppt3Power",
+    "ledBrightness",
+    "_live_error",
+)
+CONTROL_FIELDS = (
+    "mode",
+    "canChangeMode",
+    "allowChargeFromGrid",
+    "preventDischarge",
+    "chargeFromGridMaxPower",
+    "minSoc",
+    "maxSoc",
+)
+SOLAR_FIELDS = (
+    "mpptId",
+    "orientation",
+    "tilt",
+    "peakPower",
+    "solarPanelsInParallel",
+    "solarPanelsInSeries",
+)
+BEEMBOX_FIELDS = ("id", "power", "lastAlive")
+BEEMBOX_SUMMARY_FIELDS = (
+    "wattHour",
+    "totalDay",
+    "totalMonth",
+    "lastDbm",
+    "lastProduction",
+)
+
+
+def _pick(source: Any, fields: tuple[str, ...]) -> dict[str, Any]:
+    if not isinstance(source, dict):
+        return {}
+    return {key: source[key] for key in fields if key in source}
+
+
+class SerialMasker:
+    """Remplace chaque numéro de série par device_1, device_2…
+
+    Le même numéro donne toujours le même alias (casse ignorée), qu'il
+    apparaisse comme clé, comme valeur ou dans un topic MQTT.
+    """
+
+    def __init__(self, serials: list[Any]) -> None:
+        self._aliases: dict[str, str] = {}
+        for serial in serials:
+            if (
+                isinstance(serial, str)
+                and serial
+                and serial.upper() not in self._aliases
+            ):
+                self._aliases[serial.upper()] = f"device_{len(self._aliases) + 1}"
+        # Les plus longs d'abord, pour qu'un numéro n'en masque pas un autre.
+        ordered = sorted(self._aliases, key=len, reverse=True)
+        self._pattern = (
+            re.compile("|".join(re.escape(s) for s in ordered), re.IGNORECASE)
+            if ordered
+            else None
+        )
+
+    def text(self, value: str) -> str:
+        if self._pattern is None:
+            return value
+        return self._pattern.sub(lambda m: self._aliases[m.group(0).upper()], value)
+
+    def mask(self, value: Any) -> Any:
+        if isinstance(value, str):
+            return self.text(value)
+        if isinstance(value, dict):
+            return {
+                (self.text(k) if isinstance(k, str) else k): self.mask(v)
+                for k, v in value.items()
+            }
+        if isinstance(value, list | tuple):
+            return [self.mask(v) for v in value]
+        return value
+
+
+def _keys(source: Any) -> list[str]:
+    """Noms des clés reçues (sans les valeurs) : utile pour suivre l'API."""
+    return sorted(source) if isinstance(source, dict) else []
 
 
 async def async_get_config_entry_diagnostics(
-    hass: HomeAssistant, entry: ConfigEntry
-) -> Dict[str, Any]:
+    hass: HomeAssistant, entry: BeemConfigEntry
+) -> dict[str, Any]:
     """Return diagnostics for a config entry."""
+    runtime = entry.runtime_data
+    coordinator = runtime.coordinator
+    session = runtime.mqtt_session
+    mqtt_running = session is not None and session.connected
+    data = coordinator.data or {}
 
-    data = hass.data[DOMAIN][entry.entry_id]
-    coordinator = data.get("coordinator")
-    mqtt_client = data.get("mqtt_client")
-    energyswitch_topic = data.get("energyswitch_topic")
-    mqtt_task = data.get("mqtt_task")
+    batteries = {}
+    for serial, battery in (data.get("batteries_by_serial") or {}).items():
+        batteries[serial] = {
+            **_pick(battery, BATTERY_FIELDS),
+            "control_parameters": _pick(
+                battery.get("control_parameters"), CONTROL_FIELDS
+            ),
+            "solar_equipments": [
+                _pick(eq, SOLAR_FIELDS) for eq in battery.get("solarEquipments") or []
+            ],
+            "received_keys": _keys(battery),
+        }
+
+    summaries = data.get("beemboxes_summary_by_id") or {}
+    beemboxes = {
+        box_id: {
+            **_pick(box, BEEMBOX_FIELDS),
+            "summary": _pick(summaries.get(box_id), BEEMBOX_SUMMARY_FIELDS),
+            "summary_keys": _keys(summaries.get(box_id)),
+        }
+        for box_id, box in (data.get("beemboxes_by_id") or {}).items()
+    }
+
+    status = "OK"
+    if not mqtt_running:
+        status = "MQTT disconnected"
+    if not coordinator.last_update_success:
+        status = "REST unavailable"
 
     diagnostics = {
         "entry_info": {
             "entry_id": entry.entry_id,
             "email": entry.data.get("email"),
-            "user_id": data.get("user_id"),
-            "client_id": data.get("client_id"),
+            "user_id": runtime.user_id,
+            "client_id": runtime.client_id,
+            "options": dict(entry.options),
         },
         "mqtt": {
-            "server": getattr(mqtt_client, "hostname", None),
-            "port": getattr(mqtt_client, "port", None),
-            "status": (
-                "running" if mqtt_task and not mqtt_task.done() else "stopped/cancelled"
-            ),
-            "energyswitch_topic": energyswitch_topic,
+            "cloud_connected": runtime.cloud_mqtt_connected,
+            "status": "connected" if mqtt_running else "disconnected",
+            "topics": list(getattr(session, "topics", []) or []),
+            "energyswitch_online": dict(runtime.brain_state),
         },
         "rest_status": {
-            "last_poll": getattr(coordinator, "last_update_success", None),
-            "last_data_brief": None,
-            "poll_ok": getattr(coordinator, "last_update_success", None),
+            "last_update_success": coordinator.last_update_success,
+            "main_battery_serial": data.get("main_battery_serial"),
+            "energyswitch_serials": [
+                es.get("serialNumber") for es in data.get("energyswitches") or []
+            ],
         },
-        "devices": {},
-        "solar_equipments": [],
-        "beemboxes": [],
-        "active_sensors": [],
-        "errors": [],
+        "batteries": batteries,
+        "beemboxes": beemboxes,
+        "integration_status": status,
     }
-
-    if hasattr(coordinator, "data"):
-        last_data = coordinator.data or {}
-        diagnostics["rest_status"]["last_data_brief"] = {
-            k: (str(v)[:80] + "..." if len(str(v)) > 80 else v)
-            for k, v in last_data.items()
-            if not isinstance(v, (list, dict))
-        }
-
-        batteries_by_serial = last_data.get("batteries_by_serial", {})
-        for serial, battery in batteries_by_serial.items():
-            dev_info = {
-                "serial": serial,
-                "id": battery.get("id"),
-                "firmware": battery.get("firmwareVersion"),
-                "rest_lastKnownMeasureDate": battery.get("lastKnownMeasureDate"),
-                "fields": {k: battery.get(k) for k in battery.keys()},
-            }
-
-            mqtt_buffers = hass.data[DOMAIN][entry.entry_id].get("mqtt_buffers", {})
-            current_buffer = mqtt_buffers.get(serial.lower())
-            if current_buffer and hasattr(current_buffer, "_data"):
-                buffer_diag = {k: v[0] for k, v in current_buffer._data.items()}
-            else:
-                buffer_diag = {}
-            dev_info["mqtt_buffer"] = buffer_diag
-            diagnostics["devices"][serial] = dev_info
-
-        if "solar_equipments" in last_data:
-            for idx, eq in enumerate(last_data["solar_equipments"]):
-                diagnostics["solar_equipments"].append(
-                    {
-                        "mpptId": eq.get("mpptId"),
-                        "orientation": eq.get("orientation"),
-                        "tilt": eq.get("tilt"),
-                        "peakPower": eq.get("peakPower"),
-                        "serialNumber": eq.get("serialNumber", ""),
-                        "equip_raw": eq,
-                    }
-                )
-
-        if "beemboxes" in last_data:
-            for box in last_data["beemboxes"]:
-                diagnostics["beemboxes"].append(
-                    {
-                        "id": box.get("macAddress") or box.get("id"),
-                        "serialNumber": box.get("serialNumber"),
-                        "power": box.get("power"),
-                        "lastAlive": box.get("lastAlive"),
-                        "raw": box,
-                    }
-                )
-
-    sensors = data.get("active_sensors")
-    if sensors:
-        for ent in sensors:
-            diagnostics["active_sensors"].append(
-                {
-                    "unique_id": getattr(ent, "unique_id", None),
-                    "name": getattr(ent, "name", None),
-                    "source": (
-                        getattr(ent, "_prefer_mqtt", None) and "MQTT" or "REST"
-                        if hasattr(ent, "_prefer_mqtt")
-                        else None
-                    ),
-                    "type": type(ent).__name__,
-                }
-            )
-
-    errors = data.get("errors")
-    if errors:
-        diagnostics["errors"].extend(errors)
-
-    diagnostics["integration_status"] = "OK"
-    if mqtt_task and mqtt_task.done():
-        diagnostics["integration_status"] = "MQTT stopped or error"
-    if not getattr(coordinator, "last_update_success", True):
-        diagnostics["integration_status"] = "REST unavailable"
-
-    return diagnostics
+    masker = SerialMasker(
+        [
+            *(data.get("batteries_by_serial") or {}),
+            data.get("main_battery_serial"),
+            *(es.get("serialNumber") for es in data.get("energyswitches") or []),
+            *runtime.energyswitch_serials,
+            runtime.energyswitch_serial,
+            *runtime.brain_state,
+            *(
+                bat.get("serialNumber")
+                for bat in (data.get("batteries_by_serial") or {}).values()
+                if isinstance(bat, dict)
+            ),
+        ]
+    )
+    return async_redact_data(masker.mask(diagnostics), TO_REDACT)

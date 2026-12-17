@@ -1,238 +1,271 @@
 # Copyright (c) 2025 CharlesP44
 # SPDX-License-Identifier: MIT
+"""Intégration Beem Energy, basée sur la bibliothèque beem-energy (pybeem)."""
+
+import importlib
 import logging
-import ssl
-import asyncio
+import time
+from typing import Any
 
+from beem_energy import (
+    BeemAuthError,
+    BeemClient,
+    BeemError,
+    BeemRateLimitError,
+)
+from homeassistant.components import persistent_notification
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import ConfigEntryNotReady
-from homeassistant.helpers.typing import ConfigType
-from aiomqtt import Client, ProtocolVersion
+from homeassistant.const import EVENT_HOMEASSISTANT_STOP
+from homeassistant.core import Event, HomeAssistant
+from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
 from homeassistant.helpers import config_validation as cv
+from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers.storage import Store
+from homeassistant.helpers.typing import ConfigType
+from homeassistant.util.ssl import get_default_context
 
-from .const import DOMAIN, PLATFORMS
-from .beem_api import get_tokens, get_devices
-from .coordinator import get_beem_coordinator, async_remove_beem_coordinator
-from .exceptions import BeemConnectionError
 from . import services
+from .const import (
+    CONF_KEEPALIVE_INTERVAL,
+    DEFAULT_KEEPALIVE_INTERVAL,
+    DOMAIN,
+    MAX_KEEPALIVE_INTERVAL,
+    PLATFORMS,
+)
+from .identity import user_agent
+from .coordinator import BeemConfigEntry, BeemCoordinator, BeemRuntimeData
 
 CONFIG_SCHEMA = cv.empty_config_schema("beem_energy")
 
 _LOGGER = logging.getLogger(__name__)
 
+# Clés historiques de config_entry.data <-> paramètres de BeemClient.
+_TOKEN_KEYS = {
+    "access_token": "access_token",
+    "user_id": "user_id",
+    "rest_expires_at": "rest_expires_at",
+    "client_id": "mqtt_client_id",
+    "mqtt_token": "mqtt_token",
+    "mqtt_expires_at": "mqtt_token_expires_at",
+}
+
+
+def tokens_to_entry_data(tokens: dict[str, Any]) -> dict[str, Any]:
+    """Convertit BeemClient.tokens au format stocké dans config_entry.data."""
+    return {
+        entry_key: tokens.get(client_key)
+        for entry_key, client_key in _TOKEN_KEYS.items()
+        if tokens.get(client_key) is not None
+    }
+
+
+def stream_client_id(entry: ConfigEntry) -> str:
+    """clientId des appels data-stream et keep-alive, propre à Home Assistant.
+
+    Beem s'en sert pour distinguer les requêtes de Home Assistant de celles de
+    son application. Il change à chaque démarrage de l'entrée, comme avant la
+    migration vers pybeem.
+    """
+    return f"ha-stream-{entry.entry_id}-{int(time.time())}"
+
+
+def create_client(hass: HomeAssistant, entry: ConfigEntry) -> BeemClient:
+    """Crée le client Beem en réutilisant les tokens sauvegardés.
+
+    Les tokens sont réécrits dans la config entry à chaque renouvellement,
+    ce qui évite un login (et un risque de HTTP 429) à chaque redémarrage.
+    """
+
+    def _save_tokens(tokens: dict[str, Any]) -> None:
+        hass.config_entries.async_update_entry(
+            entry, data={**entry.data, **tokens_to_entry_data(tokens)}
+        )
+
+    saved = {
+        client_key: entry.data[entry_key]
+        for entry_key, client_key in _TOKEN_KEYS.items()
+        if entry.data.get(entry_key) is not None
+    }
+    return BeemClient(
+        entry.data.get("email"),
+        entry.data.get("password"),
+        **saved,
+        # Demandé par Beem : les flux de données ouverts par Home Assistant
+        # portent un clientId reconnaissable, distinct de celui de l'app.
+        stream_client_id=stream_client_id(entry),
+        user_agent=user_agent(hass),
+        session=async_get_clientsession(hass),
+        ssl_context=get_default_context(),
+        on_tokens_updated=_save_tokens,
+    )
+
+
+def _notify_rate_limit(
+    hass: HomeAssistant, err: BeemRateLimitError, delay: float | None = None
+) -> None:
+    """delay : attente réelle avant le nouvel essai (s), sinon celle de l'API."""
+    minutes = max(1, round((delay or err.retry_after or 1200) / 60))
+    persistent_notification.async_create(
+        hass,
+        (
+            "L'API Beem bloque temporairement les connexions (HTTP 429). "
+            f"Home Assistant réessaiera dans environ {minutes} min."
+        ),
+        title="Beem Energy - Limite API atteinte",
+        notification_id=f"{DOMAIN}_rate_limit",
+    )
+
 
 async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
-    """Initialisation globale, vide ici."""
+    """Initialisation globale : les services sont enregistrés une seule fois.
+
+    Ils restent disponibles quel que soit le nombre de comptes chargés et
+    vérifient eux-mêmes que l'appareil ciblé appartient à un compte chargé.
+    """
+    services.async_register_services(hass)
     return True
 
 
-async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+# Options des versions 2026.11 et antérieures (dépôt Beem_Energy) :
+# « enable_internal_energy » n'est plus lue, et le keep-alive valait 240 s par
+# défaut, une valeur que l'ancien code ignorait (2 min codées en dur).
+_LEGACY_OPTION_KEYS = ("enable_internal_energy",)
+_LEGACY_KEEPALIVE_DEFAULT = 240
+# Mots de passe d'une ancienne version, inutilisés depuis.
+_LEGACY_PASSWORD_STORE = "Beem_Energy_passwords"
+
+
+async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    """Migre une entrée créée par une version antérieure à 2026.12."""
+    if entry.version > 1:
+        # Entrée d'une version plus récente : retour arrière non géré.
+        return False
+
+    if entry.minor_version < 2:
+        options = {
+            k: v for k, v in entry.options.items() if k not in _LEGACY_OPTION_KEYS
+        }
+        interval = options.get(CONF_KEEPALIVE_INTERVAL)
+        if interval == _LEGACY_KEEPALIVE_DEFAULT:
+            options[CONF_KEEPALIVE_INTERVAL] = DEFAULT_KEEPALIVE_INTERVAL
+        elif isinstance(interval, int) and interval > MAX_KEEPALIVE_INTERVAL:
+            options[CONF_KEEPALIVE_INTERVAL] = MAX_KEEPALIVE_INTERVAL
+        await Store(hass, 1, _LEGACY_PASSWORD_STORE).async_remove()
+        hass.config_entries.async_update_entry(
+            entry, options=options, version=1, minor_version=2
+        )
+        _LOGGER.info("Entrée %s migrée vers la version 1.2", entry.entry_id)
+
+    return True
+
+
+async def async_setup_entry(hass: HomeAssistant, entry: BeemConfigEntry) -> bool:
     """Initialisation d'une entrée de configuration."""
-    data = entry.data
-    email = data.get("email")
-    password = data.get("password")
+    # pybeem importe aiomqtt (paho, dnspython) à la première connexion MQTT ;
+    # cet import lit des fichiers sur disque : on le fait hors de la boucle
+    # d'événements pour éviter l'avertissement « Detected blocking call ».
+    await hass.async_add_import_executor_job(importlib.import_module, "aiomqtt")
 
+    client = create_client(hass, entry)
+
+    # Aucun état n'est conservé hors de l'entrée : un nouvel essai après un
+    # échec repart toujours d'un client et d'un coordinator neufs.
     try:
-        tokens = await get_tokens(hass, entry, email, password)
-    except BeemConnectionError as err:
-        msg = str(err).lower()
-        if "429" in msg or "limite api" in msg or "bloqu" in msg or "réessayez" in msg:
-            raise ConfigEntryNotReady(str(err)) from err
-        raise
+        await client.ensure_access_token()
+        coordinator = BeemCoordinator(hass, entry, client)
+        try:
+            await coordinator.async_config_entry_first_refresh()
+        except ConfigEntryNotReady:
+            # Un HTTP 429 arrive ici déjà converti par le coordinator.
+            if coordinator.last_rate_limit is not None:
+                _notify_rate_limit(
+                    hass, coordinator.last_rate_limit, coordinator.pause_remaining
+                )
+            raise
+        client_id = await client.get_mqtt_client_id()
+    except BeemRateLimitError as err:
+        _notify_rate_limit(hass, err)
+        raise ConfigEntryNotReady(str(err)) from err
+    except BeemAuthError as err:
+        raise ConfigEntryAuthFailed(f"Identifiants Beem refusés : {err}") from err
+    except BeemError as err:
+        raise ConfigEntryNotReady(f"Beem indisponible : {err}") from err
 
-    client_id = tokens["client_id"]
-    token_mqtt = tokens["mqtt_token"]
-    user_id = tokens["user_id"]
-    token_rest = tokens["access_token"]
+    data = coordinator.data or {}
+    batteries = data.get("batteries", [])
+    energyswitch_serial = data.get("energyswitch_serial")
+    # Tous les EnergySwitch du compte (une maison chacun, si plusieurs maisons).
+    energyswitch_serials = [
+        es["serialNumber"]
+        for es in data.get("energyswitches") or []
+        if es.get("serialNumber")
+    ]
 
-    try:
-        devices_payload = await get_devices(token_rest)
-        batteries = devices_payload.get("batteries", []) or []
-        energyswitches = devices_payload.get("energySwitches", []) or []
-        energyswitch_serial = (
-            energyswitches[0].get("serialNumber") if energyswitches else None
-        )
-    except Exception as err:
-        raise ConfigEntryNotReady(f"Beem devices indisponibles: {err}") from err
-
-    if batteries:
-        for bat in batteries:
-            if "serialNumber" in bat and bat["serialNumber"]:
-                bat["serialNumber"] = str(bat["serialNumber"]).strip().upper()
-    if energyswitch_serial:
-        energyswitch_serial = str(energyswitch_serial).strip().upper()
-
-    if not all([client_id, token_mqtt, user_id]):
-        _LOGGER.error("Tokens Beem incomplets (client_id/mqtt_token/user_id).")
-        raise ConfigEntryNotReady("Erreur d'authentification (temporaire ?).")
-
-    try:
-
-        def make_ssl_context():
-            ctx = ssl.create_default_context()
-            ctx.check_hostname = True
-            ctx.verify_mode = ssl.CERT_REQUIRED
-            return ctx
-
-        context = await hass.async_add_executor_job(make_ssl_context)
-        mqtt_client = Client(
-            hostname=tokens.get("mqtt_server", "mqtt.beem.energy"),
-            port=tokens.get("mqtt_port", 8084),
-            username="unused",
-            password=token_mqtt,
-            tls_context=context,
-            transport="websockets",
-            protocol=ProtocolVersion.V5,
-            identifier=client_id,
-            keepalive=45,
-        )
-    except Exception as err:
-        _LOGGER.error("Échec de la connexion MQTT à Beem: %s", err)
-        raise ConfigEntryNotReady from err
-
-    _LOGGER.info(
-        "MQTT connecté à %s:%s",
-        tokens.get("mqtt_server", "mqtt.beem.energy"),
-        tokens.get("mqtt_port", 8084),
+    entry.runtime_data = BeemRuntimeData(
+        client=client,
+        coordinator=coordinator,
+        user_id=client.user_id,
+        client_id=client_id,
+        batteries=batteries,
+        energyswitch_serial=energyswitch_serial,
+        energyswitch_serials=energyswitch_serials,
     )
 
-    energyswitch_topic = None
-    if energyswitch_serial:
-        energyswitch_topic = f"brain/{energyswitch_serial}"
-        _LOGGER.info("🔌 Topic MQTT energyswitch (online): %s", energyswitch_topic)
-
-    # Détection d'éventuelles maisons multiples : préférer l'endpoint paginated si disponible,
-    # sinon tomber en fallback sur les houseId présents sur les appareils.
-    house_ids: set[str] = set()
-
-    try:
-        from .beem_api import get_houses as _get_houses
-
-        houses_list = await _get_houses(token_rest)
-        for h in houses_list or []:
-            hid = h.get("id") or h.get("houseId")
-            if hid:
-                house_ids.add(str(hid))
-    except Exception:
-        # ignore et fallback
-        pass
-
-    # Fallback : collecter houseId depuis les devices retournés par /devices
-    if not house_ids and devices_payload:
-        for bat in batteries:
-            hid = bat.get("houseId") or bat.get("house_id")
-            if hid:
-                house_ids.add(str(hid))
-        for box in devices_payload.get("beemboxes", []) or []:
-            hid = box.get("houseId") or box.get("house_id")
-            if hid:
-                house_ids.add(str(hid))
-
-    if len(house_ids) <= 1:
-        # Comportement inchangé pour 0 ou 1 maison
-        coordinator = await get_beem_coordinator(hass, entry, token_rest, email, password)
-        stored_coordinator = coordinator
-        coordinators_map = None
-    else:
-        # Crée un coordinator par maison. Ne pas agréger — conserver le premier en 'coordinator' pour compatibilité.
-        coordinators_map: dict[str, object] = {}
-        for hid in sorted(house_ids):
-            c = await get_beem_coordinator(
-                hass, entry, token_rest, email, password, house_id=hid
-            )
-            coordinators_map[hid] = c
-        # Garder le premier coordinator comme valeur 'coordinator' pour compatibilité descendante
-        first_hid = sorted(house_ids)[0]
-        stored_coordinator = coordinators_map[first_hid]
-
-    hass.data.setdefault(DOMAIN, {})[entry.entry_id] = {
-        "mqtt_client": mqtt_client,
-        "user_id": user_id,
-        "client_id": client_id,
-        "token_rest": token_rest,
-        "batteries": batteries,
-        "energyswitch_topic": energyswitch_topic,
-        "energyswitch_serial": energyswitch_serial,
-        "coordinator": stored_coordinator,
-        "coordinators": coordinators_map,
-        "mqtt_task": None,
-    }
-
     _LOGGER.debug(
-        "[INIT] Entry %s : batteries=%s, energyswitch=%s, user_id=%s",
+        "[INIT] Entry %s : batteries=%s, energyswitch=%s",
         entry.entry_id,
         [b.get("serialNumber") for b in batteries],
         energyswitch_serial,
-        user_id,
     )
 
+    # Options modifiées : rechargement pour appliquer les nouveaux réglages.
+    # Le listener est aussi appelé à chaque sauvegarde des tokens (data) :
+    # on ne recharge que si les options ont changé.
+    options_at_setup = dict(entry.options)
+
+    async def _async_update_listener(
+        hass: HomeAssistant, updated: BeemConfigEntry
+    ) -> None:
+        if dict(updated.options) != options_at_setup:
+            await hass.config_entries.async_reload(updated.entry_id)
+
+    entry.async_on_unload(entry.add_update_listener(_async_update_listener))
+
+    # Home Assistant ne décharge pas les entrées à l'arrêt : sans cela, chaque
+    # redémarrage laisserait des flux ouverts côté Beem (jusqu'à 30 min), le
+    # clientId changeant à chaque démarrage.
+    async def _async_on_stop(_event: Event) -> None:
+        await _async_stop_activity(entry.runtime_data)
+
+    entry.async_on_unload(
+        hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, _async_on_stop)
+    )
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
-
-    services.async_register_services(hass, entry)
-
     _LOGGER.info("[INIT] Setup_entry terminé pour %s.", entry.entry_id)
     return True
 
 
-async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
-    """Nettoyage à la suppression de l'intégration."""
+async def _async_stop_activity(data: BeemRuntimeData) -> None:
+    """Arrête minuteurs, session MQTT et flux de données (une seule fois)."""
+    if data.unloading:
+        return
+    data.unloading = True
+    while data.unsubs:
+        data.unsubs.pop()()
+    session, data.mqtt_session = data.mqtt_session, None
+    if session is not None:
+        await session.stop()
+    await data.coordinator.async_stop_streams()
+
+
+async def async_unload_entry(hass: HomeAssistant, entry: BeemConfigEntry) -> bool:
+    """Nettoyage au déchargement de l'entrée."""
     _LOGGER.info("Déchargement de l'intégration Beem Energy pour %s", entry.entry_id)
 
-    services.async_unload_services(hass)
-
-    platforms_unloaded = await hass.config_entries.async_unload_platforms(
-        entry, PLATFORMS
-    )
-
-    if platforms_unloaded:
-        entry_data = hass.data.get(DOMAIN, {}).get(entry.entry_id)
-
-        if entry_data:
-            mqtt_client = entry_data.get("mqtt_client")
-            if mqtt_client:
-                try:
-                    await mqtt_client.__aexit__(None, None, None)
-                    _LOGGER.info("Client MQTT Cloud Beem fermé proprement.")
-                except Exception as e:
-                    _LOGGER.warning(
-                        "Erreur lors de la fermeture du client MQTT : %s", e
-                    )
-
-            # Cancel periodic tasks (timers) to avoid leaks after reload/unload
-            timed_tasks = entry_data.get("timed_tasks", [])
-            if timed_tasks:
-                _LOGGER.info("Annulation de %d tâches périodiques (timers).", len(timed_tasks))
-                for cancel_task in list(timed_tasks):
-                    try:
-                        # cancel_task is the unsubscribe/cancel callable returned by async_track_time_interval
-                        cancel_task()
-                    except Exception as e:
-                        _LOGGER.debug("Erreur lors de l'annulation d'une tâche périodique: %s", e)
-
-            # Cancel the beem cloud listener task if present
-            beem_task = entry_data.get("beem_cloud_task_battery")
-            if beem_task:
-                try:
-                    if hasattr(beem_task, "cancel"):
-                        beem_task.cancel()
-                        # Await it briefly to allow cancellation to propagate
-                        try:
-                            await beem_task
-                        except asyncio.CancelledError:
-                            _LOGGER.debug("beem_cloud_task_battery annulé avec succès")
-                        except Exception as e:
-                            _LOGGER.debug("Erreur lors de l'attente d'annulation de beem_task: %s", e)
-                except Exception as e:
-                    _LOGGER.debug("Erreur lors de l'annulation du beem_cloud_task_battery: %s", e)
-
-            hass.data[DOMAIN].pop(entry.entry_id, None)
-            _LOGGER.info(
-                "Données pour l'entrée %s nettoyées de hass.data.", entry.entry_id
-            )
-
-        async_remove_beem_coordinator(hass, entry.entry_id)
-    else:
+    # Plateformes d'abord : si leur déchargement échoue, l'entrée reste
+    # entière (MQTT et flux toujours actifs) au lieu d'être à moitié arrêtée.
+    if not await hass.config_entries.async_unload_platforms(entry, PLATFORMS):
         _LOGGER.error("Échec du déchargement des plateformes pour %s.", entry.entry_id)
-
-    return platforms_unloaded
+        return False
+    await _async_stop_activity(entry.runtime_data)
+    return True
