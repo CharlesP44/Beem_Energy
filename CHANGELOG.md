@@ -2,7 +2,7 @@
 
 Les versions suivent le calendrier (`AAAA.MM.N`).
 
-## 2026.12.17
+## 2026.12.18
 
 Première version issue de l'audit de décembre 2026, avec un code réécrit autour de la bibliothèque [pybeem](https://github.com/CharlesP44/pybeem) (`beem-energy` sur PyPI).
 
