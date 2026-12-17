@@ -3,4 +3,4 @@
 pytest-homeassistant-custom-component==0.13.294  # Home Assistant 2025.11.0
 pycares==4.11.0  # aiodns 3.5 (HA 2025.11) ne fonctionne pas avec pycares 5
 beem-energy==1.0.0
-pandas==2.3.3
+pandas==3.1.2

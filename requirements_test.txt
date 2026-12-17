@@ -4,4 +4,4 @@
 pytest-homeassistant-custom-component==0.13.375
 # Dépendances de manifest.json (non installées par le plugin de test).
 beem-energy==1.0.0
-pandas==2.3.3
+pandas==3.1.2
