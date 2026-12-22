@@ -16,6 +16,8 @@ updates:
     ignore:
       # Home Assistant doit rester aligné sur la clé homeassistant de hacs.json.
       - dependency-name: "homeassistant"
+      # habluetooth suit la version fixée par Home Assistant (package_constraints.txt).
+      - dependency-name: "habluetooth"
       # pandas 3 n'est pas installable avec Home Assistant (dépendances en
       # conflit) : on suit seulement les versions 2.x.
       - dependency-name: "pandas"
