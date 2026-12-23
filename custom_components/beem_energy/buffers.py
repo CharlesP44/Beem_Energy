@@ -105,6 +105,15 @@ class LiveBatteryView(dict):
     def __bool__(self) -> bool:
         return bool(self._current())
 
+    # Sans ces deux méthodes, dict comparerait son propre contenu, toujours vide.
+    def __eq__(self, other: object) -> bool:
+        if isinstance(other, LiveBatteryView):
+            other = other._current()
+        return self._current() == other
+
+    def __ne__(self, other: object) -> bool:
+        return not self == other
+
     def get(self, key, default=None):
         return self._current().get(key, default)
 
